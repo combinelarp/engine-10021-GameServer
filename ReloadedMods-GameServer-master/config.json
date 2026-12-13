@@ -1,0 +1,11 @@
+{
+    "BCubesServer": "",
+    "DBDataServer": "",
+    "ip": "0.0.0.0",
+    "legacyPacketRemap": -1,
+    "luaGameFolder": "Script/g1001_g1030/JailBreak/src",
+    "mapFolder": "../API/map/m1401",
+    "maxPlayers": 20,
+    "onlineMode": 0,
+    "port": 19130
+}

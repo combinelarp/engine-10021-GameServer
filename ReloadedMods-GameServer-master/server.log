@@ -1,0 +1,30 @@
+--------------------------------------------------------------------------------
+LOG START: 12-12-2026 15:26:37
+--------------------------------------------------------------------------------
+(Main) 2026-12-12 15:26:37 [INFO]: Config loaded from config.json
+(Main) 2026-12-12 15:26:37 [WARN]: Could not find config.yml (tried multiple paths for mapFolder=map/m1000)
+(Main) 2026-12-12 15:26:37 [DEBUG]: IP=0.0.0.0, Port=19130, Max Players=20, Map Path=map/m1000, Online Mode=false
+(Main) 2026-12-12 15:26:37 [INFO]: [ChestGUI] ==================================================
+(Main) 2026-12-12 15:26:37 [INFO]: [ChestGUI] ## ChestGUI Plugin ##
+(Main) 2026-12-12 15:26:37 [INFO]: [ChestGUI] Status -> RUNNING!
+(Main) 2026-12-12 15:26:37 [INFO]: [ChestGUI] Author -> ZNFDev
+(Main) 2026-12-12 15:26:37 [INFO]: [ChestGUI] ==================================================
+(Main) 2026-12-12 15:26:37 [INFO]: [MobileGame] shop: added goods group 0 (category=0 icon= name=gui.shop.tab.others)
+(Main) 2026-12-12 15:26:37 [INFO]: [MobileGame] shop: added goods to group category=0 (itemId=276)
+(Main) 2026-12-12 15:26:37 [INFO]: [MobileGame] shop: added goods to group category=0 (itemId=278)
+(Main) 2026-12-12 15:26:37 [INFO]: [MobileGame] shop: added goods group 1 (category=3 icon= name=gui.shop.tab.others)
+(Main) 2026-12-12 15:26:37 [INFO]: [MobileGame] shop: added goods to group category=3 (itemId=17)
+(Main) 2026-12-12 15:26:37 [INFO]: [MobileGame] shop: added goods group 2 (category=4 icon= name=gui.shop.tab.others)
+(Main) 2026-12-12 15:26:37 [INFO]: [MobileGame] shop: added goods to group category=4 (itemId=297)
+(Main) 2026-12-12 15:26:37 [INFO]: [MobileGame] shop: added goods to group category=4 (itemId=260)
+(Main) 2026-12-12 15:26:37 [INFO]: [MobileGame] -> merchant npc 100000 at (16.0,63.0,14.0) to 0 peer(s)
+(Main) 2026-12-12 15:26:37 [INFO]: Shop merchant placed at (16.0,63.0,14.0)
+(Main) 2026-12-12 15:26:37 [INFO]: Starting server...
+(Main) 2026-12-12 15:26:37 [INFO]: Server started at 0.0.0.0:19130
+(Main) 2026-12-12 15:26:37 [INFO]: Server started
+(Main) 2026-12-12 15:26:37 [INFO]: SqliteDB: opened gameData/game.db
+(Main) 2026-12-12 15:26:37 [WARN]: MultiLanTipSetting: cannot open Media/Setting/GameTip
+(Main) 2026-12-12 15:26:37 [INFO]: Loading script: Script/g1001_g1030/JailBreak/src/ScriptMain.lua
+(Main) 2026-12-12 15:26:37 [ERROR]: [Lua] loadfile error: cannot open Script/g1001_g1030/JailBreak/src/ScriptMain.lua: No such file or directory
+(Main) 2026-12-12 15:26:37 [INFO]: Scripts loaded successfully
+(Main) 2026-12-12 15:26:37 [INFO]: Spawn position after GameInit: [14, 63, 14]

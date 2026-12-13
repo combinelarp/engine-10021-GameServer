@@ -82,8 +82,18 @@ static void pushInventoryProxy(lua_State* L, ui64 rakssid) {
     }, 1);
     lua_setfield(L, -2, "addItemToInventory");
 
+    // clear: wipe the mobile peer's 36-slot inventory and push it.
+    lua_pushinteger(L, (lua_Integer)rakssid);
+    lua_pushcclosure(L, [](lua_State* L) -> int {
+        ui64 id = (ui64)lua_tointeger(L, lua_upvalueindex(1));
+        auto mp = Server::Instance()->getNetwork()->getMobileProtocol();
+        if (mp) { mp->clearInventory(id); mp->sendInventoryTo(id); }
+        return 0;
+    }, 1);
+    lua_setfield(L, -2, "clear");
+
     const char* methods[] = {
-        "clear", "getItemNum", "removeItem", "getInventoryEnderChest",
+        "getItemNum", "removeItem", "getInventoryEnderChest",
         "setItemStackInfo", "setItem", "getItem", NULL
     };
     for (int i = 0; methods[i]; i++) {
@@ -166,6 +176,49 @@ static void pushEntityProxy(lua_State* L, ui64 rakssid) {
     }, 1);
     lua_setfield(L, -2, "addItem");
 
+    // addGunItem(id, num, damage, bullets, isReverse): grant a gun with ammo.
+    lua_pushinteger(L, (lua_Integer)rakssid);
+    lua_pushcclosure(L, [](lua_State* L) -> int {
+        ui64 id = (ui64)lua_tointeger(L, lua_upvalueindex(1));
+        int itemId = (int)luaL_optinteger(L, 1, 0);
+        int count = (int)luaL_optinteger(L, 2, 1);
+        if (count <= 0) count = 1;
+        int bullets = (int)luaL_optinteger(L, 4, 0);
+        auto mp = Server::Instance()->getNetwork()->getMobileProtocol();
+        if (mp)
+        {
+            mp->giveGunItemTo(id, itemId, count, bullets);
+            mp->sendInventoryTo(id);
+        }
+        return 0;
+    }, 1);
+    lua_setfield(L, -2, "addGunItem");
+
+    // equipArmor(id, damage): grant an armor piece as an item.
+    lua_pushinteger(L, (lua_Integer)rakssid);
+    lua_pushcclosure(L, [](lua_State* L) -> int {
+        ui64 id = (ui64)lua_tointeger(L, lua_upvalueindex(1));
+        int itemId = (int)luaL_optinteger(L, 1, 0);
+        auto mp = Server::Instance()->getNetwork()->getMobileProtocol();
+        if (mp && itemId != 0)
+        {
+            mp->giveItemTo(id, itemId, 1);
+            mp->sendInventoryTo(id);
+        }
+        return 0;
+    }, 1);
+    lua_setfield(L, -2, "equipArmor");
+
+    // clearInv(): wipe the mobile inventory.
+    lua_pushinteger(L, (lua_Integer)rakssid);
+    lua_pushcclosure(L, [](lua_State* L) -> int {
+        ui64 id = (ui64)lua_tointeger(L, lua_upvalueindex(1));
+        auto mp = Server::Instance()->getNetwork()->getMobileProtocol();
+        if (mp) { mp->clearInventory(id); mp->sendInventoryTo(id); }
+        return 0;
+    }, 1);
+    lua_setfield(L, -2, "clearInv");
+
     // changeClothes / resetClothes: update the peer's appearance and broadcast
     // S2CPacketUserAttr (id 54) so other clients see the new skin/uniform.
     lua_pushinteger(L, (lua_Integer)rakssid);
@@ -237,8 +290,8 @@ static void pushEntityProxy(lua_State* L, ui64 rakssid) {
 
     // generic no-op methods
     const char* methods[] = {
-        "addNightVisionPotionEffect", "addGunItem", "equipArmor",
-        "removeItem", "clearInv", "setEntityHealth", "heal", "updateExp",
+        "addNightVisionPotionEffect",
+        "removeItem", "setEntityHealth", "heal", "updateExp",
         "getPosition", "getYaw", "setPositionAndRotation", "getSex",
         "isWatchMode", "setAllowFlying", "changeMaxHealth", "getMaxHealth",
         "getDiamond", "getGold", "subCurrency", "setUnlockedCommodities", "addBackpackCapacity",

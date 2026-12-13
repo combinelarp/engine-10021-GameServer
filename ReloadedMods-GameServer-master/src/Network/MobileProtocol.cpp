@@ -1526,8 +1526,8 @@ void MobileProtocol::sendInventoryTo(ui64 sid)
         putSvarint(pkt, peer.invItem[slot]); // id
         putSvarint(pkt, peer.invCount[slot]); // size
         putSvarint(pkt, 0); // damage
-        putSvarint(pkt, 0); // curClipBullet
-        putSvarint(pkt, 0); // totalBullet
+        putSvarint(pkt, peer.invClip[slot]); // curClipBullet
+        putSvarint(pkt, peer.invTotal[slot]); // totalBullet
         putSvarint(pkt, slot); // index
         putUvarint(pkt, 0); // enchantments count
     }
@@ -1542,6 +1542,8 @@ bool MobileProtocol::giveItem(Peer& peer, int itemId, int count)
         if (peer.invItem[slot] == itemId)
         {
             peer.invCount[slot] += count;
+            peer.invClip[slot] = 0;
+            peer.invTotal[slot] = 0;
             return true;
         }
     for (int slot = 0; slot < 36; ++slot)
@@ -1549,6 +1551,8 @@ bool MobileProtocol::giveItem(Peer& peer, int itemId, int count)
         {
             peer.invItem[slot] = itemId;
             peer.invCount[slot] = count;
+            peer.invClip[slot] = 0;
+            peer.invTotal[slot] = 0;
             return true;
         }
     return false;
@@ -1565,6 +1569,71 @@ void MobileProtocol::giveItemTo(ui64 sid, int itemId, int count)
     LogInfo("[MobileGame] giveItemTo sid=%llu itemId=%d count=%d",
             (unsigned long long)sid, itemId, count);
     giveItem(it->second, itemId, count);
+}
+
+void MobileProtocol::giveGunItemTo(ui64 sid, int itemId, int count, int clipBullet)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end())
+    {
+        LogWarn("[MobileGame] giveGunItemTo: no peer for sid=%llu", (unsigned long long)sid);
+        return;
+    }
+    Peer& peer = it->second;
+    int total = clipBullet;
+    auto mit = m_gunMaxBullet.find(itemId);
+    if (mit != m_gunMaxBullet.end() && mit->second > 0)
+        total = mit->second;
+    if (total <= 0) total = clipBullet > 0 ? clipBullet : 1;
+    int clip = clipBullet > 0 ? clipBullet : total;
+    if (clip > total) clip = total;
+
+    LogInfo("[MobileGame] giveGunItemTo sid=%llu itemId=%d count=%d clip=%d total=%d",
+            (unsigned long long)sid, itemId, count, clip, total);
+
+    for (int slot = 0; slot < 36; ++slot)
+        if (peer.invItem[slot] == itemId)
+        {
+            peer.invCount[slot] += count;
+            peer.invClip[slot] = clip;
+            peer.invTotal[slot] = total;
+            return;
+        }
+    for (int slot = 0; slot < 36; ++slot)
+        if (peer.invItem[slot] == 0)
+        {
+            peer.invItem[slot] = itemId;
+            peer.invCount[slot] = count > 0 ? count : 1;
+            peer.invClip[slot] = clip;
+            peer.invTotal[slot] = total;
+            return;
+        }
+}
+
+void MobileProtocol::clearInventory(ui64 sid)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end()) return;
+    Peer& peer = it->second;
+    for (int slot = 0; slot < 36; ++slot)
+    {
+        peer.invItem[slot] = 0;
+        peer.invCount[slot] = 0;
+        peer.invClip[slot] = 0;
+        peer.invTotal[slot] = 0;
+    }
+}
+
+void MobileProtocol::setGunMaxBullet(int gunId, int maxBullet)
+{
+    if (gunId == 0) return;
+    m_gunMaxBullet[gunId] = maxBullet;
+}
+
+void MobileProtocol::setBulletCapacity(int bulletId, int capacity)
+{
+    if (bulletId == 0) return;
+    m_bulletCapacity[bulletId] = capacity;
 }
 
 bool MobileProtocol::hasInventoryItems(ui64 sid)

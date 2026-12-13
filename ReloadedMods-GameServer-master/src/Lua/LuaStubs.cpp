@@ -467,11 +467,34 @@ void registerLuaStubs(lua_State* L) {
     }, 0);
     lua_setfield(L, -2, "changeCommodityList");
 
+    // setGunSetting(settingTable)
+    lua_pushcclosure(L, [](lua_State* L) -> int {
+        auto mp = Server::Instance()->getNetwork()->getMobileProtocol();
+        if (!mp || !lua_istable(L, 1)) return 0;
+        int gunId = 0, maxBullet = 0;
+        lua_getfield(L, 1, "gunId"); if (lua_isnumber(L, -1)) gunId = (int)lua_tointeger(L, -1); lua_pop(L, 1);
+        lua_getfield(L, 1, "maxBulletNum"); if (lua_isnumber(L, -1)) maxBullet = (int)lua_tointeger(L, -1); lua_pop(L, 1);
+        mp->setGunMaxBullet(gunId, maxBullet);
+        return 0;
+    }, 0);
+    lua_setfield(L, -2, "setGunSetting");
+
+    // setBulletClipSetting(bulletId, capacity)
+    lua_pushcclosure(L, [](lua_State* L) -> int {
+        auto mp = Server::Instance()->getNetwork()->getMobileProtocol();
+        if (!mp) return 0;
+        int bulletId = (int)luaL_optinteger(L, 1, 0);
+        int capacity = (int)luaL_optinteger(L, 2, 0);
+        mp->setBulletCapacity(bulletId, capacity);
+        return 0;
+    }, 0);
+    lua_setfield(L, -2, "setBulletClipSetting");
+
     // Additional no-op functions that scripts might call
     const char* noop_funcs[] = {
         "stopServer", "addCoinMapping",
         "setServerGameType", "setMaxInventorySize",
-        "setGunSetting", "setPlayerKnockBackCoefficient", "setBulletClipSetting",
+        "setPlayerKnockBackCoefficient",
         "setSneakShowName",
         "setBreakBlockSoon", "setCanDamageItem", "showBuyRespawn", "setBlockAttr",
         "setToolAttr", "showGoNpcMerchant", "ZScore", "ZIncrBy", "ZRange",

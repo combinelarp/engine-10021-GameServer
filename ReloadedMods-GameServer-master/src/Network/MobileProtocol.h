@@ -96,6 +96,10 @@ public:
     // Inventory helpers exposed to the Lua bridge.
     void sendInventoryTo(ui64 sid);
     void giveItemTo(ui64 sid, int itemId, int count);
+    void giveGunItemTo(ui64 sid, int itemId, int count, int clipBullet);
+    void clearInventory(ui64 sid);
+    void setGunMaxBullet(int gunId, int maxBullet);
+    void setBulletCapacity(int bulletId, int capacity);
     bool hasInventoryItems(ui64 sid);
     struct Peer {
         std::string name = "Player";
@@ -131,6 +135,8 @@ public:
         // the shop item only after it receives S2CPacketPlayerInventory (26).
         int invItem[36] = {};
         int invCount[36] = {};
+        int invClip[36] = {};
+        int invTotal[36] = {};
         // UpdateShop is sent again once the client is in the world, because the
         // login-time packet arrives before the client creates its shop object.
         bool shopSent = false;
@@ -194,6 +200,8 @@ private:
 private:
     Sender m_send;
     std::unordered_map<ui64, Peer> m_peers;
+    std::unordered_map<int, int> m_gunMaxBullet;
+    std::unordered_map<int, int> m_bulletCapacity;
     int m_nextEntityId = 1;             // entity ids are handed out per login
 
     struct ScriptedBlock { int x, y, z, id, meta; };

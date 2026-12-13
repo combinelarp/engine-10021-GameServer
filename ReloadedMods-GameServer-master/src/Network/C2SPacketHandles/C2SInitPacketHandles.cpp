@@ -40,8 +40,9 @@ static void pushInventoryProxy(lua_State* L, ui64 rakssid) {
     lua_pushinteger(L, (lua_Integer)rakssid);
     lua_pushcclosure(L, [](lua_State* L) -> int {
         ui64 id = (ui64)lua_tointeger(L, lua_upvalueindex(1));
-        int itemId = (int)luaL_optinteger(L, 1, 0);
-        int count = (int)luaL_optinteger(L, 2, 1);
+        int base = lua_istable(L, 1) ? 2 : 1;
+        int itemId = (int)luaL_optinteger(L, base, 0);
+        int count = (int)luaL_optinteger(L, base + 1, 1);
         if (count <= 0) count = 1;
         auto mp = Server::Instance()->getNetwork()->getMobileProtocol();
         if (mp) { mp->giveItemTo(id, itemId, count); mp->sendInventoryTo(id); }
@@ -53,11 +54,13 @@ static void pushInventoryProxy(lua_State* L, ui64 rakssid) {
     lua_pushinteger(L, (lua_Integer)rakssid);
     lua_pushcclosure(L, [](lua_State* L) -> int {
         ui64 id = (ui64)lua_tointeger(L, lua_upvalueindex(1));
+        // arg table location: skip leading self when called as a method
+        int tblIdx = (lua_istable(L, 1) && lua_istable(L, 2)) ? 2 : 1;
         int itemId = 0, count = 1;
-        if (lua_istable(L, 1)) {
-            lua_getfield(L, 1, "id"); itemId = (int)lua_tointeger(L, -1); lua_pop(L, 1);
-            lua_getfield(L, 1, "size");
-            if (lua_isnil(L, -1)) { lua_pop(L, 1); lua_getfield(L, 1, "num"); }
+        if (lua_istable(L, tblIdx)) {
+            lua_getfield(L, tblIdx, "id"); itemId = (int)lua_tointeger(L, -1); lua_pop(L, 1);
+            lua_getfield(L, tblIdx, "size");
+            if (lua_isnil(L, -1)) { lua_pop(L, 1); lua_getfield(L, tblIdx, "num"); }
             count = (int)lua_tointeger(L, -1); lua_pop(L, 1);
             if (count <= 0) count = 1;
         }
@@ -73,8 +76,9 @@ static void pushInventoryProxy(lua_State* L, ui64 rakssid) {
     lua_pushinteger(L, (lua_Integer)rakssid);
     lua_pushcclosure(L, [](lua_State* L) -> int {
         ui64 id = (ui64)lua_tointeger(L, lua_upvalueindex(1));
-        int itemId = (int)luaL_optinteger(L, 1, 0);
-        int count = (int)luaL_optinteger(L, 2, 1);
+        int base = lua_istable(L, 1) ? 2 : 1;
+        int itemId = (int)luaL_optinteger(L, base, 0);
+        int count = (int)luaL_optinteger(L, base + 1, 1);
         if (count <= 0) count = 1;
         auto mp = Server::Instance()->getNetwork()->getMobileProtocol();
         if (mp) { mp->giveItemTo(id, itemId, count); mp->sendInventoryTo(id); }
@@ -161,8 +165,9 @@ static void pushEntityProxy(lua_State* L, ui64 rakssid) {
     lua_pushinteger(L, (lua_Integer)rakssid);
     lua_pushcclosure(L, [](lua_State* L) -> int {
         ui64 id = (ui64)lua_tointeger(L, lua_upvalueindex(1));
-        int itemId = (int)luaL_optinteger(L, 1, 0);
-        int count = (int)luaL_optinteger(L, 2, 1);
+        int base = lua_istable(L, 1) ? 2 : 1;
+        int itemId = (int)luaL_optinteger(L, base, 0);
+        int count = (int)luaL_optinteger(L, base + 1, 1);
         if (count <= 0) count = 1;
         LogInfo("[MobileGame] entityProxy:addItem sid=%llu itemId=%d count=%d",
                 (unsigned long long)id, itemId, count);
@@ -180,10 +185,11 @@ static void pushEntityProxy(lua_State* L, ui64 rakssid) {
     lua_pushinteger(L, (lua_Integer)rakssid);
     lua_pushcclosure(L, [](lua_State* L) -> int {
         ui64 id = (ui64)lua_tointeger(L, lua_upvalueindex(1));
-        int itemId = (int)luaL_optinteger(L, 1, 0);
-        int count = (int)luaL_optinteger(L, 2, 1);
+        int base = lua_istable(L, 1) ? 2 : 1;
+        int itemId = (int)luaL_optinteger(L, base, 0);
+        int count = (int)luaL_optinteger(L, base + 1, 1);
         if (count <= 0) count = 1;
-        int bullets = (int)luaL_optinteger(L, 4, 0);
+        int bullets = (int)luaL_optinteger(L, base + 3, 0);
         auto mp = Server::Instance()->getNetwork()->getMobileProtocol();
         if (mp)
         {
@@ -198,7 +204,8 @@ static void pushEntityProxy(lua_State* L, ui64 rakssid) {
     lua_pushinteger(L, (lua_Integer)rakssid);
     lua_pushcclosure(L, [](lua_State* L) -> int {
         ui64 id = (ui64)lua_tointeger(L, lua_upvalueindex(1));
-        int itemId = (int)luaL_optinteger(L, 1, 0);
+        int base = lua_istable(L, 1) ? 2 : 1;
+        int itemId = (int)luaL_optinteger(L, base, 0);
         auto mp = Server::Instance()->getNetwork()->getMobileProtocol();
         if (mp && itemId != 0)
         {

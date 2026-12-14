@@ -9,6 +9,10 @@
 #include "DB/SqliteDB.h"
 #include "Setting/MultiLanTipSetting.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
 extern "C" {
 #include <lua.h>
 #include <lauxlib.h>
@@ -283,26 +287,223 @@ static void ensureSqliteInit() {
     SqliteDB::getInstance()->init("gameData/game.db");
 }
 
+// The game type under which script data is stored. Scripts call
+// startDBService(gameType) or startDBServiceByGameType(gameType), and some read
+// back with getDBDataByGameType(gameType, ...). Save and load must use the same
+// type, or the row is written under one key and read from another.
+static std::string g_dbGameType = "default";
+
+static void setDbGameType(lua_State* L, int idx) {
+    if (lua_isstring(L, idx)) {
+        const char* t = lua_tostring(L, idx);
+        std::string s = t ? t : "";
+        g_dbGameType = s.empty() ? "default" : s;
+    } else {
+        g_dbGameType = "default";
+    }
+}
+
+// Accept a number or a numeric string for user id / sub key.
+static bool luaToInt64(lua_State* L, int idx, long long& out) {
+    int t = lua_type(L, idx);
+    if (t == LUA_TNUMBER) { out = (long long)lua_tointeger(L, idx); return true; }
+    if (t == LUA_TSTRING) {
+        const char* s = lua_tostring(L, idx);
+        if (!s || !*s) return false;
+        char* end = nullptr;
+        long long v = strtoll(s, &end, 10);
+        if (end == s) return false;
+        out = v;
+        return true;
+    }
+    return false;
+}
+
+static void jsonEscapeAppend(const char* s, size_t len, std::string& out) {
+    static const char* hex = "0123456789abcdef";
+    out += '"';
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out += hex[c >> 4];
+                    out += hex[c & 0x0f];
+                } else {
+                    out += (char)c;
+                }
+        }
+    }
+    out += '"';
+}
+
+static std::string luaNumberToString(lua_Number n) {
+    char buf[64];
+    long long i = (long long)n;
+    if ((lua_Number)i == n)
+        snprintf(buf, sizeof(buf), "%lld", i);
+    else
+        snprintf(buf, sizeof(buf), "%.17g", (double)n);
+    return std::string(buf);
+}
+
+// Lua 5.1 has no lua_absindex / lua_rawlen.
+static int absIndex(lua_State* L, int idx) {
+    return (idx > 0 || idx <= LUA_REGISTRYINDEX) ? idx : lua_gettop(L) + idx + 1;
+}
+
+// Encode a Lua string, number, boolean or table (nested) as JSON so saving a
+// table never writes an empty value.
+static bool luaValueToJson(lua_State* L, int idx, std::string& out, int depth) {
+    idx = absIndex(L, idx);
+    if (depth > 32) return false;
+    switch (lua_type(L, idx)) {
+        case LUA_TNIL:
+            out += "null";
+            return true;
+        case LUA_TBOOLEAN:
+            out += lua_toboolean(L, idx) ? "true" : "false";
+            return true;
+        case LUA_TNUMBER:
+            out += luaNumberToString(lua_tonumber(L, idx));
+            return true;
+        case LUA_TSTRING: {
+            size_t len = 0;
+            const char* s = lua_tolstring(L, idx, &len);
+            jsonEscapeAppend(s ? s : "", s ? len : 0, out);
+            return true;
+        }
+        case LUA_TTABLE:
+            break;
+        default:
+            return false;
+    }
+
+    // A table is an array when its integer keys run 1..n without gaps.
+    bool isArray = true;
+    lua_Integer maxIndex = 0;
+    lua_pushnil(L);
+    while (lua_next(L, idx) != 0) {
+        if (lua_type(L, -2) == LUA_TNUMBER) {
+            lua_Number k = lua_tonumber(L, -2);
+            lua_Integer ik = (lua_Integer)k;
+            if ((lua_Number)ik != k || ik < 1)
+                isArray = false;
+            else if (ik > maxIndex)
+                maxIndex = ik;
+        } else {
+            isArray = false;
+        }
+        lua_pop(L, 1);
+    }
+    lua_Integer len = (lua_Integer)lua_objlen(L, idx);
+    if (isArray && len != maxIndex)
+        isArray = false;
+
+    if (isArray) {
+        out += '[';
+        for (lua_Integer i = 1; i <= len; ++i) {
+            if (i > 1) out += ',';
+            lua_rawgeti(L, idx, i);
+            if (!luaValueToJson(L, -1, out, depth + 1)) {
+                lua_pop(L, 1);
+                return false;
+            }
+            lua_pop(L, 1);
+        }
+        out += ']';
+        return true;
+    }
+
+    out += '{';
+    bool first = true;
+    lua_pushnil(L);
+    while (lua_next(L, idx) != 0) {
+        if (!first) out += ',';
+        first = false;
+        if (lua_type(L, -2) == LUA_TSTRING) {
+            size_t klen = 0;
+            const char* k = lua_tolstring(L, -2, &klen);
+            jsonEscapeAppend(k ? k : "", k ? klen : 0, out);
+        } else if (lua_type(L, -2) == LUA_TNUMBER) {
+            std::string key = luaNumberToString(lua_tonumber(L, -2));
+            jsonEscapeAppend(key.c_str(), key.size(), out);
+        } else {
+            lua_pop(L, 2);
+            return false;
+        }
+        out += ':';
+        if (!luaValueToJson(L, -1, out, depth + 1)) {
+            lua_pop(L, 2);
+            return false;
+        }
+        lua_pop(L, 1);
+    }
+    out += '}';
+    return true;
+}
+
 static int startDBService(lua_State* L) {
     ensureSqliteInit();
+    if (lua_gettop(L) >= 1) setDbGameType(L, 1);
+    else g_dbGameType = "default";
     return 0;
 }
 
 static int startDBServiceByGameType(lua_State* L) {
     ensureSqliteInit();
+    setDbGameType(L, 1);
+    return 0;
+}
+
+static int setServerGameType(lua_State* L) {
+    setDbGameType(L, 1);
     return 0;
 }
 
 static int setDBData(lua_State* L) {
-    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return 0;
-    long long userId = (long long)lua_tointeger(L, 1);
-    int subKey = (int)lua_tointeger(L, 2);
+    long long userId = 0;
+    long long subKey = 0;
+    if (!luaToInt64(L, 1, userId) || !luaToInt64(L, 2, subKey)) {
+        LogError("[Lua setDBData] bad user id / sub key (arg1=%s arg2=%s)",
+                 luaL_typename(L, 1), luaL_typename(L, 2));
+        return 0;
+    }
+
     std::string data;
-    if (lua_isstring(L, 3)) data = lua_tostring(L, 3);
-    else if (lua_isboolean(L, 3)) data = lua_toboolean(L, 3) ? "true" : "false";
-    else if (lua_isnumber(L, 3)) data = std::to_string(lua_tonumber(L, 3));
+    switch (lua_type(L, 3)) {
+        case LUA_TSTRING: {
+            size_t len = 0;
+            const char* s = lua_tolstring(L, 3, &len);
+            data.assign(s ? s : "", s ? len : 0);
+            break;
+        }
+        case LUA_TNUMBER:
+            data = luaNumberToString(lua_tonumber(L, 3));
+            break;
+        case LUA_TBOOLEAN:
+            data = lua_toboolean(L, 3) ? "true" : "false";
+            break;
+        case LUA_TTABLE:
+            if (!luaValueToJson(L, 3, data, 0)) {
+                LogError("[Lua setDBData] cannot convert table to JSON: type=%s user=%lld sub=%lld",
+                         g_dbGameType.c_str(), userId, subKey);
+                return 0;
+            }
+            break;
+        default:
+            data.clear();
+            break;
+    }
+
     ensureSqliteInit();
-    SqliteDB::getInstance()->setDBData("default", userId, subKey, data);
+    SqliteDB::getInstance()->setDBData(g_dbGameType, userId, (int)subKey, data);
     return 0;
 }
 
@@ -310,35 +511,49 @@ static void deliverDBData(lua_State* L, long long userId, int subKey, const std:
     if (luaEventBegin(L, "GetDataFromDBEvent")) {
         lua_pushinteger(L, (lua_Integer)userId);
         lua_pushinteger(L, (lua_Integer)subKey);
-        lua_pushstring(L, data.c_str());
-        luaEventEnd(L, 3);
+        lua_pushlstring(L, data.c_str(), data.size());
+        luaEventEnd(L, 3, 0, "GetDataFromDBEvent");
     }
 }
 
 static int getDBData(lua_State* L) {
-    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2)) return 0;
-    long long userId = (long long)lua_tointeger(L, 1);
-    int subKey = (int)lua_tointeger(L, 2);
+    long long userId = 0;
+    long long subKey = 0;
+    if (!luaToInt64(L, 1, userId) || !luaToInt64(L, 2, subKey)) {
+        LogError("[Lua getDBData] bad user id / sub key (arg1=%s arg2=%s)",
+                 luaL_typename(L, 1), luaL_typename(L, 2));
+        lua_pushstring(L, "");
+        return 1;
+    }
     ensureSqliteInit();
     bool found = false;
-    std::string data = SqliteDB::getInstance()->getDBData("default", userId, subKey, found);
-    if (!found) data = "";
-    deliverDBData(L, userId, subKey, data);
-    return 0;
+    std::string data = SqliteDB::getInstance()->getDBData(g_dbGameType, userId, (int)subKey, found);
+    deliverDBData(L, userId, (int)subKey, data);
+    // Also returned as a value, for scripts that read the result directly.
+    lua_pushlstring(L, data.c_str(), data.size());
+    return 1;
 }
 
 static int getDBDataByGameType(lua_State* L) {
     std::string gameType = "default";
-    if (lua_isstring(L, 1)) gameType = lua_tostring(L, 1);
-    if (!lua_isnumber(L, 2) || !lua_isnumber(L, 3)) return 0;
-    long long userId = (long long)lua_tointeger(L, 2);
-    int subKey = (int)lua_tointeger(L, 3);
+    if (lua_isstring(L, 1)) {
+        const char* t = lua_tostring(L, 1);
+        if (t && *t) gameType = t;
+    }
+    long long userId = 0;
+    long long subKey = 0;
+    if (!luaToInt64(L, 2, userId) || !luaToInt64(L, 3, subKey)) {
+        LogError("[Lua getDBDataByGameType] bad user id / sub key (arg2=%s arg3=%s)",
+                 luaL_typename(L, 2), luaL_typename(L, 3));
+        lua_pushstring(L, "");
+        return 1;
+    }
     ensureSqliteInit();
     bool found = false;
-    std::string data = SqliteDB::getInstance()->getDBData(gameType, userId, subKey, found);
-    if (!found) data = "";
-    deliverDBData(L, userId, subKey, data);
-    return 0;
+    std::string data = SqliteDB::getInstance()->getDBData(gameType, userId, (int)subKey, found);
+    deliverDBData(L, userId, (int)subKey, data);
+    lua_pushlstring(L, data.c_str(), data.size());
+    return 1;
 }
 
 void registerLuaStubs(lua_State* L) {
@@ -417,6 +632,8 @@ void registerLuaStubs(lua_State* L) {
     lua_setfield(L, -2, "startDBService");
     lua_pushcclosure(L, startDBServiceByGameType, 0);
     lua_setfield(L, -2, "startDBServiceByGameType");
+    lua_pushcclosure(L, setServerGameType, 0);
+    lua_setfield(L, -2, "setServerGameType");
     lua_pushcclosure(L, setDBData, 0);
     lua_setfield(L, -2, "setDBData");
     lua_pushcclosure(L, getDBData, 0);
@@ -493,7 +710,7 @@ void registerLuaStubs(lua_State* L) {
     // Additional no-op functions that scripts might call
     const char* noop_funcs[] = {
         "stopServer", "addCoinMapping",
-        "setServerGameType", "setMaxInventorySize",
+        "setMaxInventorySize",
         "setPlayerKnockBackCoefficient",
         "setSneakShowName",
         "setBreakBlockSoon", "setCanDamageItem", "showBuyRespawn", "setBlockAttr",
@@ -589,9 +806,16 @@ void registerLuaStubs(lua_State* L) {
         lua_pushstring(L, eventNames[ei]);
         lua_pushcclosure(L, [](lua_State* L) -> int {
             const char* ev = lua_tostring(L, lua_upvalueindex(1));
+            // Scripts use both forms:
+            //   Event.registerCallBack(func)      -> func is arg 1
+            //   Event:registerCallBack(func)      -> self is arg 1, func is arg 2
+            //   BaseListener.registerCallBack(Event, func) -> func is arg 2
+            int fnIdx = lua_isfunction(L, 1) ? 1 : (lua_isfunction(L, 2) ? 2 : 0);
+            if (fnIdx == 0)
+                return 0;
             lua_getglobal(L, "__event_callbacks");
             if (lua_istable(L, -1)) {
-                lua_pushvalue(L, 1);
+                lua_pushvalue(L, fnIdx);
                 lua_setfield(L, -2, ev);
             }
             lua_pop(L, 1);

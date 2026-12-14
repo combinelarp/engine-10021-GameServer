@@ -8,8 +8,6 @@
 #include <sstream>
 #include <thread>
 
-#include <curl/curl.h>
-
 #include "Core.h"
 #include "Server.h"
 #include "World/World.h"
@@ -20,6 +18,10 @@
 #include "Api/PluginManager.h"
 #include "Api/ChestGUI/ChestGUI.h"
 #include "Network/protocol/S2CPackets.h"
+#include "DB/SqliteDB.h"
+#include "json.hpp"
+
+using json = nlohmann::json;
 
 // Stable key for a block position (used by the scripted-chest cache).
 static std::string chestKey(int x, int y, int z)
@@ -27,6 +29,96 @@ static std::string chestKey(int x, int y, int z)
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%d,%d,%d", x, y, z);
     return std::string(buf);
+}
+
+// Persisted player data (money, diamonds, golds, inventory) stored in the
+// SQLite game_data table under subKey 1, keyed by platform user id.
+static constexpr int DB_SUBKEY_PLAYER_DATA = 1;
+static constexpr const char* DB_GAME_TYPE = "mobilegame";
+
+// Serialize a peer's wallet + inventory into a JSON string for the DB.
+static std::string serializePlayerData(const MobileProtocol::Peer& p)
+{
+    json j;
+    j["money"] = (long long)p.money;
+    j["diamonds"] = (long long)p.diamonds;
+    j["golds"] = (long long)p.golds;
+    json inv = json::array();
+    for (int s = 0; s < 36; ++s)
+    {
+        if (p.invItem[s] != 0 && p.invCount[s] > 0)
+            inv.push_back(json::array({s, p.invItem[s], p.invCount[s]}));
+    }
+    j["inv"] = inv;
+    return j.dump();
+}
+
+// Deserialize a JSON player-data blob back into a peer. Returns true on
+// success; clears the inventory first so a stale partial load cannot stack.
+static bool deserializePlayerData(const std::string& s, MobileProtocol::Peer& p)
+{
+    for (int s = 0; s < 36; ++s)
+    {
+        p.invItem[s] = 0;
+        p.invCount[s] = 0;
+        p.invClip[s] = 0;
+        p.invTotal[s] = 0;
+    }
+    try
+    {
+        json j = json::parse(s);
+        p.money = j.value("money", 0LL);
+        p.diamonds = j.value("diamonds", 0LL);
+        p.golds = j.value("golds", 0LL);
+        if (j.contains("inv") && j["inv"].is_array())
+        {
+            for (auto& e : j["inv"])
+            {
+                int slot = e[0].get<int>();
+                int id = e[1].get<int>();
+                int count = e[2].get<int>();
+                if (slot >= 0 && slot < 36 && id != 0 && count > 0)
+                {
+                    p.invItem[slot] = id;
+                    p.invCount[slot] = count;
+                    p.invClip[slot] = 0;
+                    p.invTotal[slot] = 0;
+                }
+            }
+        }
+        return true;
+    }
+    catch (const std::exception&)
+    {
+        return false;
+    }
+}
+
+// Deduct a shop price from the player's wallet.
+// bcubes/diamonds are the premium currency and are checked first; cash is the
+// fallback. Returns false when the player cannot afford it (no deduction made).
+// `usedDiamonds` is set to true when diamonds were deducted.
+static bool tryPay(MobileProtocol::Peer& peer, i32 /*coinId*/, i32 price, bool& usedDiamonds)
+{
+    usedDiamonds = false;
+    if (price <= 0) return true;
+    // Premium currency (bcubes/diamonds) first — this is what diamond-shop
+    // items cost, and it's what the player actually has (999M starting grant).
+    if (peer.diamonds >= price)
+    {
+        peer.diamonds -= price;
+        usedDiamonds = true;
+        return true;
+    }
+    // Fall back to cash.
+    if (peer.money >= price)
+    {
+        peer.money -= price;
+        usedDiamonds = false;
+        return true;
+    }
+    usedDiamonds = true; // default for the error message
+    return false;
 }
 
 namespace {
@@ -474,6 +566,12 @@ namespace {
         return out;
     }
 
+    // ---------------------------------------------------------------------------
+    // Player data persistence uses the local SQLite DB only. The old HTTP
+    // (dbDataServer) client was dead code and is removed: saving no longer
+    // needs a network service.
+    // ---------------------------------------------------------------------------
+
 } // namespace
 
 MobileProtocol::MobileProtocol(Sender sender)
@@ -507,7 +605,65 @@ void MobileProtocol::send(ui64 sid, const std::vector<ui8>& packet, bool ordered
 
 void MobileProtocol::onDisconnect(ui64 sid)
 {
+    // Persist the player's wallet and inventory before the session state is
+    // dropped, so rejoining the server restores their progress.
+    savePlayerData(sid);
+
+    auto it = m_peers.find(sid);
+
+    // If the player was driving a vehicle, remove it and tell everyone.
+    if (it != m_peers.end() && it->second.vehicleId != 0)
+    {
+        auto vit = m_vehicles.find(it->second.vehicleId);
+        if (vit != m_vehicles.end())
+        {
+            std::vector<ui8> despawn;
+            despawn.push_back(0x0f); // RemoveEntity = 15
+            putSvarint(despawn, vit->second.entityId);
+            for (auto& entry : m_peers)
+                if (entry.first != sid && entry.second.entityId != 0)
+                    send(entry.first, despawn, true);
+            m_vehicles.erase(vit);
+        }
+    }
+
     m_peers.erase(sid);
+}
+
+// Store the player's wallet + inventory in the local SQLite DB, keyed by the
+// platform user id. Logs on success.
+void MobileProtocol::savePlayerData(ui64 sid)
+{
+    auto it = m_peers.find(sid);
+    // entityId == 0 means login did not finish; do not overwrite real data
+    // with a half-initialised peer.
+    if (it == m_peers.end() || it->second.entityId == 0 || it->second.platformUserId == 0)
+        return;
+    if (SqliteDB::getInstance()->setDBData(DB_GAME_TYPE,
+                                          (long long)it->second.platformUserId,
+                                          DB_SUBKEY_PLAYER_DATA,
+                                          serializePlayerData(it->second)))
+    {
+        LogInfo("[MobileGame] saved player data for %llu: money=%lld diamonds=%lld",
+                (unsigned long long)sid, (long long)it->second.money,
+                (long long)it->second.diamonds);
+    }
+}
+
+// Restore the player's wallet + inventory from the local SQLite DB. Returns
+// true when saved data existed and was applied.
+bool MobileProtocol::loadPlayerData(ui64 sid)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end() || it->second.platformUserId == 0)
+        return false;
+    bool found = false;
+    std::string saved = SqliteDB::getInstance()->getDBData(DB_GAME_TYPE,
+                                                           (long long)it->second.platformUserId,
+                                                           DB_SUBKEY_PLAYER_DATA, found);
+    if (!found)
+        return false;
+    return deserializePlayerData(saved, it->second);
 }
 
 void MobileProtocol::handlePacket(ui64 sid, const ui8* data, size_t len)
@@ -635,6 +791,37 @@ void MobileProtocol::handlePacket(ui64 sid, const ui8* data, size_t len)
                     (unsigned long long)sid, merchantId);
             break;
         }
+        case 0x20: // C2S SpawnVehicle = 32
+            handleSpawnVehicle(sid, body, bodyLen);
+            break;
+        case 0x08: // C2S VehicleMovement = 8
+            handleVehicleMovement(sid, body, bodyLen);
+            break;
+        case 0x27: // C2S TakeVehicle = 39
+            handleTakeVehicle(sid, body, bodyLen);
+            break;
+        case 0x2d: // C2S BuyVehicle = 45
+            handleBuyVehicle(sid, body, bodyLen);
+            break;
+        case 0x2e: // C2S LockVehicle = 46
+            handleLockVehicle(sid, body, bodyLen);
+            break;
+        case 0x2f: // C2S VehicleAction = 47
+            handleVehicleAction(sid, body, bodyLen);
+            break;
+        case 0x33: // C2S LeaveAircraft / LeaveVehicle = 51
+            handleLeaveVehicle(sid, body, bodyLen);
+            break;
+        case 0x21: // C2S GunFireResult = 33 (shot fired / hit result)
+            handleGunFire(sid, body, bodyLen);
+            break;
+        case 0x50: // C2S WatchRespawn = 80 (no server state needed)
+        case 0x51: // C2S MovementInput = 81 (client-side movement only)
+        case 0x52: // C2S SendJumpChanged = 82 (client-side jump only)
+            break;
+        case 0x53: // C2S SendPlayerRotation = 83 (head yaw + pitch)
+            handlePlayerRotation(sid, body, bodyLen);
+            break;
         case ID_PING_C2S: // 2018 C2S Ping (id 29)
         {
             size_t off = 0;
@@ -795,6 +982,27 @@ void MobileProtocol::completeLogin(ui64 sid, const std::string& openId, const st
         }
     }
 
+    // Save and load must use the same id. For legacy logins the id is the
+    // hash computed above, so store it on the peer or the saved data is keyed
+    // to 0 and is never found again.
+    peer.platformUserId = platformUserId;
+
+    // Load the player's persisted wallet + inventory (money, diamonds, golds,
+    // item slots). New players get the starting diamond grant instead.
+    if (loadPlayerData(sid))
+    {
+        LogInfo("[MobileGame] loaded player data for %llu: money=%lld diamonds=%lld",
+                (unsigned long long)platformUserId, (long long)peer.money,
+                (long long)peer.diamonds);
+    }
+    else
+    {
+        peer.diamonds = 999000000LL;
+        peer.golds = 0LL;
+        LogInfo("[MobileGame] new player %llu granted %lld diamonds",
+                (unsigned long long)platformUserId, peer.diamonds);
+    }
+
     std::vector<std::string> otherNames;
     for (const auto& entry : m_peers)
     {
@@ -904,12 +1112,37 @@ void MobileProtocol::completeLogin(ui64 sid, const std::string& openId, const st
 
 void MobileProtocol::sendInitMoney(ui64 sid)
 {
+    auto it = m_peers.find(sid);
+    long long d = 0, g = 0;
+    if (it != m_peers.end())
+    {
+        d = it->second.diamonds;
+        g = it->second.golds;
+    }
     std::vector<ui8> money;
     money.push_back(69);
-    putSvarint64(money, 999000000LL);
-    putSvarint64(money, 0LL); // golds
+    putSvarint64(money, d >= 0 ? d : 0);
+    putSvarint64(money, g >= 0 ? g : 0);
     send(sid, money, true);
-    LogInfo("[MobileGame] -> InitMoney 999000000 diamonds to %llu", (unsigned long long)sid);
+    LogInfo("[MobileGame] -> InitMoney diamonds=%lld golds=%lld to %llu",
+            (long long)d, (long long)g, (unsigned long long)sid);
+}
+
+void MobileProtocol::sendDiamonds(ui64 sid)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end())
+        return;
+    // Re-send InitMoney (id 69) with the live diamond/gcube balance so the
+    // client wallet updates after a purchase.
+    std::vector<ui8> pkt;
+    pkt.push_back(69);
+    putSvarint64(pkt, it->second.diamonds >= 0 ? it->second.diamonds : 0);
+    putSvarint64(pkt, it->second.golds >= 0 ? it->second.golds : 0);
+    send(sid, pkt, true);
+    LogInfo("[MobileGame] -> diamonds=%lld golds=%lld to %llu",
+            (long long)it->second.diamonds, (long long)it->second.golds,
+            (unsigned long long)sid);
 }
 
 void MobileProtocol::sendLoginResponse(ui64 sid, Peer& peer,
@@ -1537,24 +1770,39 @@ void MobileProtocol::sendInventoryTo(ui64 sid)
 bool MobileProtocol::giveItem(Peer& peer, int itemId, int count)
 {
     if (itemId == 0 || count <= 0)
+    {
+        LogWarn("[MobileGame] giveItem: invalid itemId=%d count=%d", itemId, count);
         return false;
+    }
+    // Stack onto an existing stack of the same item.
     for (int slot = 0; slot < 36; ++slot)
-        if (peer.invItem[slot] == itemId)
+        if (peer.invItem[slot] == itemId && peer.invCount[slot] > 0)
         {
             peer.invCount[slot] += count;
             peer.invClip[slot] = 0;
             peer.invTotal[slot] = 0;
+            LogInfo("[MobileGame] giveItem: stacked itemId=%d count=%d on slot %d",
+                    itemId, count, slot);
             return true;
         }
+    // Find a free slot: itemId == 0 OR count <= 0 (a stale/empty slot).
+    int fullSlots = 0;
     for (int slot = 0; slot < 36; ++slot)
-        if (peer.invItem[slot] == 0)
+    {
+        if (peer.invItem[slot] == 0 || peer.invCount[slot] <= 0)
         {
             peer.invItem[slot] = itemId;
             peer.invCount[slot] = count;
             peer.invClip[slot] = 0;
             peer.invTotal[slot] = 0;
+            LogInfo("[MobileGame] giveItem: put itemId=%d count=%d in free slot %d",
+                    itemId, count, slot);
             return true;
         }
+        ++fullSlots;
+    }
+    LogWarn("[MobileGame] giveItem: inventory FULL (%d slots used), cannot add itemId=%d count=%d",
+            fullSlots, itemId, count);
     return false;
 }
 
@@ -1714,26 +1962,80 @@ void MobileProtocol::handleBuyCommodity(ui64 sid, const ui8* body, size_t bodyLe
         return;
     }
 
+    i32 price = found->blockymodsPrice != 0 ? found->blockymodsPrice : found->blockmanPrice;
+    // Free claims (GetCommodity) cost nothing; normal merchant purchases deduct
+    // from bcubes/diamonds first, then cash.
+    bool usedDiamonds = false;
+    if (!freeCommodity && !tryPay(peer, found->coinId, price, usedDiamonds))
+    {
+        const char* msg = usedDiamonds ? "Not enough diamonds" : "Not enough cash";
+        sendResult(2, msg);
+        LogInfo("[MobileGame] buy: insufficient funds merchant=%d group=%d index=%d id=%d price=%d money=%lld diamonds=%lld from %llu",
+                merchantId, groupIndex, commodityIndex, commodityId, price,
+                (long long)peer.money, (long long)peer.diamonds, (unsigned long long)sid);
+        return;
+    }
+
+    // App-currency goods (itemId >= 10000, e.g. the cash packs) are not real
+    // items. Put the amount into the wallet cash instead of the inventory;
+    // the client has no item definition for them and crashes on the stack.
     if (found->itemId >= 10000)
     {
         peer.money += found->itemNum;
+        // Notify the client they received cash, otherwise nothing shows up.
+        {
+            std::vector<ui8> ntf;
+            ntf.push_back(80); // NotifyGetItem = 80
+            putSvarint(ntf, found->itemId);   // itemId
+            putSvarint(ntf, found->itemMeta); // meta
+            putSvarint(ntf, found->itemNum > 0 ? found->itemNum : 1); // count
+            send(sid, ntf, true);
+        }
         sendCurrency(sid);
+        sendDiamonds(sid);
+        notifyCurrencyChange(sid);
         sendResult(1, std::string());
+        savePlayerData(sid);
         LogInfo("[MobileGame] buy cash: merchant=%d +%d -> %lld to %llu",
                 merchantId, found->itemNum, (long long)peer.money,
                 (unsigned long long)sid);
         return;
     }
 
+    // Make sure there's room in the inventory BEFORE taking the money, so a
+    // full inventory never costs the player anything.
+    if (found->itemId == 0)
+    {
+        sendResult(2, "Invalid item");
+        LogInfo("[MobileGame] buy: itemId=0 for merchant=%d group=%d index=%d id=%d from %llu",
+                merchantId, groupIndex, commodityIndex, commodityId, (unsigned long long)sid);
+        return;
+    }
     if (!giveItem(peer, found->itemId, found->itemNum > 0 ? found->itemNum : 1))
     {
-        sendResult(2, std::string());
-        LogInfo("[MobileGame] buy: inventory full for %llu", (unsigned long long)sid);
+        // Refund the payment since we can't give the item.
+        if (usedDiamonds) peer.diamonds += price; else peer.money += price;
+        sendResult(2, "Inventory full");
+        LogInfo("[MobileGame] buy: inventory full for %llu (refunded %d)",
+                (unsigned long long)sid, price);
         return;
     }
 
     sendInventoryTo(sid);
+    // Tell the client what item was received.
+    {
+        std::vector<ui8> ntf;
+        ntf.push_back(80); // NotifyGetItem = 80
+        putSvarint(ntf, found->itemId);   // itemId
+        putSvarint(ntf, found->itemMeta); // meta
+        putSvarint(ntf, found->itemNum > 0 ? found->itemNum : 1); // count
+        send(sid, ntf, true);
+    }
+    sendCurrency(sid);
+    sendDiamonds(sid);
+    notifyCurrencyChange(sid);
     sendResult(1, std::string());
+    savePlayerData(sid);
     LogInfo("[MobileGame] buy OK: merchant=%d group=%d(%d) item=%d x%d to %llu%s",
             merchantId, foundGroup ? foundGroup->index : -1, groupIndex,
             found->itemId, found->itemNum, (unsigned long long)sid,
@@ -1789,33 +2091,525 @@ void MobileProtocol::handleBuyGoods(ui64 sid, const ui8* body, size_t bodyLen)
     // App-currency goods (itemId >= 10000, e.g. the cash packs) are not real
     // items. Put the amount into the wallet cash instead of the inventory;
     // the client has no item definition for them and crashes on the stack.
+    i32 price = found->blockymodsPrice != 0 ? found->blockymodsPrice : found->blockmanPrice;
+    bool usedDiamonds = false;
+    if (!tryPay(peer, found->coinId, price, usedDiamonds))
+    {
+        putSvarint(res, 5); // failed by plugin / insufficient funds
+        const char* msg = usedDiamonds ? "Not enough diamonds" : "Not enough cash";
+        putString(res, msg);
+        send(sid, res, true);
+        LogInfo("[MobileGame] shop buy: insufficient funds group=%d index=%d id=%d price=%d money=%lld diamonds=%lld from %llu",
+                groupIndex, goodsIndex, goodsId, price,
+                (long long)peer.money, (long long)peer.diamonds, (unsigned long long)sid);
+        return;
+    }
+
     if (found->itemId >= 10000)
     {
         peer.money += found->itemNum;
+        // Notify the client they received cash, otherwise nothing shows up.
+        {
+            std::vector<ui8> ntf;
+            ntf.push_back(80); // NotifyGetItem = 80
+            putSvarint(ntf, found->itemId);   // itemId
+            putSvarint(ntf, found->itemMeta); // meta
+            putSvarint(ntf, found->itemNum > 0 ? found->itemNum : 1); // count
+            send(sid, ntf, true);
+        }
         sendCurrency(sid);
+        sendDiamonds(sid);
+        notifyCurrencyChange(sid);
         putSvarint(res, 6); // success
         putString(res, std::string());
         send(sid, res, true);
+        savePlayerData(sid);
         LogInfo("[MobileGame] shop buy cash: group=%d +%d -> %lld to %llu",
                 groupIndex, found->itemNum, (long long)peer.money,
                 (unsigned long long)sid);
         return;
     }
 
+    // Make sure there's room in the inventory BEFORE taking the money.
+    if (found->itemId == 0)
+    {
+        putSvarint(res, 5); // failed by plugin
+        putString(res, "Invalid item");
+        send(sid, res, true);
+        LogInfo("[MobileGame] shop buy: itemId=0 for group=%d index=%d id=%d from %llu",
+                groupIndex, goodsIndex, goodsId, (unsigned long long)sid);
+        return;
+    }
     if (!giveItem(peer, found->itemId, found->itemNum > 0 ? found->itemNum : 1))
     {
+        if (usedDiamonds) peer.diamonds += price; else peer.money += price;
         putSvarint(res, 4); // inventory full
-        putString(res, std::string());
+        putString(res, "Inventory full");
         send(sid, res, true);
+        LogInfo("[MobileGame] shop buy: inventory full for %llu (refunded %d)",
+                (unsigned long long)sid, price);
         return;
     }
 
     sendInventoryTo(sid);
+    // Tell the client what item was received.
+    {
+        std::vector<ui8> ntf;
+        ntf.push_back(80); // NotifyGetItem = 80
+        putSvarint(ntf, found->itemId);   // itemId
+        putSvarint(ntf, found->itemMeta); // meta
+        putSvarint(ntf, found->itemNum > 0 ? found->itemNum : 1); // count
+        send(sid, ntf, true);
+    }
+    sendCurrency(sid);
+    sendDiamonds(sid);
+    notifyCurrencyChange(sid);
     putSvarint(res, 6); // success
     putString(res, std::string());
     send(sid, res, true);
+    savePlayerData(sid);
     LogInfo("[MobileGame] shop buy OK: group=%d item=%d x%d to %llu",
             groupIndex, found->itemId, found->itemNum, (unsigned long long)sid);
+}
+
+// ---------------------------------------------------------------------------
+// Vehicles (cars)
+// ---------------------------------------------------------------------------
+
+void MobileProtocol::handleTakeVehicle(ui64 sid, const ui8* body, size_t bodyLen)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end())
+        return;
+    Peer& peer = it->second;
+
+    // Client C2SPacketTakeVehicle: onoff (bool varint), vehicleId (int varint).
+    size_t off = 0;
+    i32 onoff = 0, vehicleId = 0;
+    if (!getSvarint(body, bodyLen, off, onoff) ||
+        !getSvarint(body, bodyLen, off, vehicleId))
+    {
+        LogWarn("[MobileGame] take vehicle from %llu: failed to parse (%zu bytes)",
+                (unsigned long long)sid, bodyLen);
+        return;
+    }
+
+    // Tell everyone the player entered/left the vehicle.
+    LogInfo("[MobileGame] take vehicle from %llu: onoff=%d vehicleId=%d peer.vehicleId=%d",
+            (unsigned long long)sid, onoff, vehicleId, peer.vehicleId);
+
+    std::vector<ui8> sync;
+    sync.push_back(0x47); // SyncTakeVehicle = 71
+    // The client looks the player up by the server entity id it got in the
+    // spawn packet, not by the platform user id.
+    putSvarint(sync, (i32)peer.entityId);       // playerId
+    putSvarint(sync, onoff);                    // onoff
+    putSvarint(sync, vehicleId);                // vehicleId (server entity id)
+    putSvarint(sync, onoff ? 1 : 0);            // isDriver
+    for (auto& entry : m_peers)
+        if (entry.second.entityId != 0)
+            send(entry.first, sync, true);
+
+    if (onoff != 0)
+    {
+        // Player is entering the vehicle.
+        if (peer.vehicleId != 0 && peer.vehicleId != vehicleId)
+        {
+            // Already in a different vehicle; leave it first (just detach,
+            // don't despawn the vehicle).
+            peer.vehicleId = 0;
+        }
+
+        auto vit = m_vehicles.find(vehicleId);
+        if (vit != m_vehicles.end())
+        {
+            // Vehicle already exists — just get in it, no new spawn.
+            vit->second.ownerSid = sid;
+            peer.vehicleId = vehicleId;
+            LogInfo("[MobileGame] %s entered existing vehicle %d (entityId=%d)",
+                    peer.name.c_str(), vehicleId, vit->second.entityId);
+            return;
+        }
+
+        // No existing vehicle with this entity ID — try fallback: find any
+        // vehicle owned by this player (client may send carId instead of entId).
+        for (auto& kv : m_vehicles)
+        {
+            if (kv.second.ownerSid == sid)
+            {
+                peer.vehicleId = kv.first;
+                LogInfo("[MobileGame] %s re-entered own vehicle %d (entityId=%d, requested=%d)",
+                        peer.name.c_str(), kv.first, kv.second.entityId, vehicleId);
+                return;
+            }
+        }
+
+        // No existing vehicle — spawn a new one.
+        int entId = m_nextVehicleEntityId++;
+        Vehicle v;
+        v.entityId = entId;
+        v.carId = vehicleId;
+        v.ownerSid = sid;
+        v.x = peer.x; v.y = peer.y; v.z = peer.z; v.yaw = peer.yaw;
+        v.locked = false;
+        m_vehicles[entId] = v;
+        peer.vehicleId = vehicleId;
+
+        // Spawn the vehicle entity so everyone can see it.
+        // ENTITY_CREATE_TYPE_VEHICLE = 5.
+        std::vector<ui8> spawn = buildSpawnCommon(entId, 5, v.x, v.y, v.z, v.yaw, entId);
+        for (auto& entry : m_peers)
+            if (entry.second.entityId != 0)
+                send(entry.first, spawn, true);
+
+        LogInfo("[MobileGame] %s spawned+entered vehicle %d (entityId=%d)",
+                peer.name.c_str(), vehicleId, entId);
+    }
+    else
+    {
+        // Player is leaving the vehicle — just detach, don't despawn.
+        if (peer.vehicleId == vehicleId)
+            peer.vehicleId = 0;
+
+        LogInfo("[MobileGame] %s left vehicle %d", peer.name.c_str(), vehicleId);
+    }
+}
+
+void MobileProtocol::handleLeaveVehicle(ui64 sid, const ui8* body, size_t bodyLen)
+{
+    // LeaveVehicle is the same wire packet as TakeVehicle with onoff = 0.
+    handleTakeVehicle(sid, body, bodyLen);
+}
+
+void MobileProtocol::handleVehicleMovement(ui64 sid, const ui8* body, size_t bodyLen)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end())
+        return;
+    Peer& peer = it->second;
+
+    if (peer.vehicleId == 0)
+        return; // not driving
+
+    // Client C2SPacketVehicleMovement (PID 8):
+    //   vehicleId (varint)         — server entity ID
+    //   x, y, z, yaw (4 floats)    — position
+    //   onGround (bool varint)
+    //   moved (bool varint)
+    //   rotated (bool varint)
+    size_t off = 0;
+    i32 vehicleId = 0;
+    if (!getSvarint(body, bodyLen, off, vehicleId))
+        return;
+
+    float values[4] = {0.f, 0.f, 0.f, 0.f};
+    if (off + sizeof(values) > bodyLen)
+    {
+        LogWarn("[MobileGame] vehicle movement from %llu: short payload (%zu bytes)",
+                (unsigned long long)sid, bodyLen);
+        return;
+    }
+    std::memcpy(values, body + off, sizeof(values));
+    off += sizeof(values);
+
+    i32 onGround = 0, moving = 0, rotating = 0;
+    getSvarint(body, bodyLen, off, onGround);
+    getSvarint(body, bodyLen, off, moving);
+    getSvarint(body, bodyLen, off, rotating);
+
+    auto vit = m_vehicles.find(vehicleId);
+    if (vit == m_vehicles.end())
+    {
+        peer.vehicleId = 0;
+        return;
+    }
+
+    Vehicle& v = vit->second;
+    v.x = values[0];
+    v.y = values[1];
+    v.z = values[2];
+    v.yaw = values[3];
+
+    // Broadcast vehicle position to all players.
+    std::vector<ui8> pkt = buildPositionUpdate(v.entityId, v.x, v.y, v.z, v.yaw, 0.f);
+    for (auto& entry : m_peers)
+        if (entry.second.entityId != 0)
+            send(entry.first, pkt, true);
+}
+
+void MobileProtocol::handleLockVehicle(ui64 sid, const ui8* body, size_t bodyLen)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end())
+        return;
+    Peer& peer = it->second;
+
+    // Client C2SPacketLockVehicle (PID 46):
+    //   onoff (bool varint)
+    //   vehicleId (int varint)     — server entity ID
+    size_t off = 0;
+    i32 onoff = 0, vehicleId = 0;
+    if (!getSvarint(body, bodyLen, off, onoff) ||
+        !getSvarint(body, bodyLen, off, vehicleId))
+        return;
+
+    auto vit = m_vehicles.find(vehicleId);
+    if (vit == m_vehicles.end())
+        return;
+
+    vit->second.locked = (onoff != 0);
+
+    std::vector<ui8> pkt;
+    pkt.push_back(0x4c); // SyncLockVehicle = 76
+    putSvarint(pkt, (i32)peer.platformUserId); // playerId
+    putSvarint(pkt, onoff);                    // onoff
+    putSvarint(pkt, vehicleId);                // vehicleId (server entity id)
+    for (auto& entry : m_peers)
+        if (entry.second.entityId != 0)
+            send(entry.first, pkt, true);
+
+    LogInfo("[MobileGame] %s %s vehicle %d", peer.name.c_str(),
+            vit->second.locked ? "locked" : "unlocked", vehicleId);
+}
+
+void MobileProtocol::handleVehicleAction(ui64 sid, const ui8* body, size_t bodyLen)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end())
+        return;
+    Peer& peer = it->second;
+
+    // Client C2SPacketVehicleActionState: vehicleId (varint), state (int varint).
+    size_t off = 0;
+    i32 vehicleId = 0, action = 0;
+    if (!getSvarint(body, bodyLen, off, vehicleId) ||
+        !getSvarint(body, bodyLen, off, action))
+        return;
+
+    auto vit = m_vehicles.find(vehicleId);
+    if (vit == m_vehicles.end())
+        return;
+
+    std::vector<ui8> pkt;
+    pkt.push_back(0x4e); // SyncVehicleAction = 78
+    putSvarint(pkt, vit->second.entityId);
+    putSvarint(pkt, action);
+    for (auto& entry : m_peers)
+        if (entry.second.entityId != 0)
+            send(entry.first, pkt, true);
+
+    LogInfo("[MobileGame] %s vehicle action %d on vehicle %d",
+            peer.name.c_str(), action, vehicleId);
+}
+
+void MobileProtocol::handleBuyVehicle(ui64 sid, const ui8* body, size_t bodyLen)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end())
+        return;
+    Peer& peer = it->second;
+
+    // Client C2SPacketBuyVehicle: vehicleId (int varint). No price from client.
+    size_t off = 0;
+    i32 vehicleId = 0;
+    if (!getSvarint(body, bodyLen, off, vehicleId))
+        return;
+
+    // Vehicles cost diamonds (bcubes).
+    const i32 price = 50000;
+    bool usedDiamonds = false;
+    if (!tryPay(peer, 2, price, usedDiamonds))
+    {
+        LogInfo("[MobileGame] buy vehicle: insufficient diamonds for %d from %llu",
+                vehicleId, (unsigned long long)sid);
+        return;
+    }
+
+    // Spawn the vehicle for the buyer.
+    int entId = m_nextVehicleEntityId++;
+    Vehicle v;
+    v.entityId = entId;
+    v.carId = vehicleId;
+    v.ownerSid = sid;
+    v.x = peer.x; v.y = peer.y; v.z = peer.z; v.yaw = peer.yaw;
+    v.locked = false;
+    m_vehicles[entId] = v;
+    peer.vehicleId = entId;
+
+    // Tell everyone about the new vehicle (SyncTakeVehicle = 71).
+    std::vector<ui8> sync;
+    sync.push_back(0x47);
+    putSvarint(sync, (i32)peer.entityId); // player server id
+    putSvarint(sync, 1); // onoff
+    putSvarint(sync, entId); // vehicleId = server entity ID
+    putSvarint(sync, 1); // isDriver
+    for (auto& entry : m_peers)
+        if (entry.second.entityId != 0)
+            send(entry.first, sync, true);
+
+    // Spawn entity. ENTITY_CREATE_TYPE_VEHICLE = 5.
+    std::vector<ui8> spawn = buildSpawnCommon(entId, 5, v.x, v.y, v.z, v.yaw, entId);
+    for (auto& entry : m_peers)
+        if (entry.second.entityId != 0)
+            send(entry.first, spawn, true);
+
+    // Update the player's owned vehicle list.
+    {
+        std::vector<ui8> own;
+        own.push_back(0x4b); // SyncPlayerOwnVehicle = 75
+        putUvarint(own, 2u); // vector count (1 entry * 2)
+        putSvarint(own, entId);
+        send(sid, own, true);
+    }
+
+    sendDiamonds(sid);
+    LogInfo("[MobileGame] %s bought vehicle %d (entityId=%d)", peer.name.c_str(),
+            vehicleId, entId);
+}
+
+void MobileProtocol::handleSpawnVehicle(ui64 sid, const ui8* body, size_t bodyLen)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end())
+        return;
+    Peer& peer = it->second;
+
+    // Client C2SPacketSpawnVehicle: carID (varint), x (float), y (float),
+    // z (float), yaw (float).
+    size_t off = 0;
+    i32 carID = 0;
+    if (!getSvarint(body, bodyLen, off, carID))
+        return;
+
+    float values[4] = {0.f, 0.f, 0.f, 0.f};
+    if (off + sizeof(values) <= bodyLen)
+        std::memcpy(values, body + off, sizeof(values));
+    else
+        return;
+
+    int entId = m_nextVehicleEntityId++;
+    Vehicle v;
+    v.entityId = entId;
+    v.carId = carID;
+    v.ownerSid = sid;
+    v.x = values[0]; v.y = values[1]; v.z = values[2]; v.yaw = values[3];
+    v.locked = false;
+    m_vehicles[entId] = v;
+    peer.vehicleId = entId;
+
+    // ENTITY_CREATE_TYPE_VEHICLE = 5.
+    std::vector<ui8> spawn = buildSpawnCommon(entId, 5, v.x, v.y, v.z, v.yaw, entId);
+    for (auto& entry : m_peers)
+        if (entry.second.entityId != 0)
+            send(entry.first, spawn, true);
+
+    LogInfo("[MobileGame] %s spawned vehicle %d (entityId=%d)", peer.name.c_str(),
+            carID, entId);
+}
+
+// ---------------------------------------------------------------------------
+// Head rotation (C2S SendPlayerRotation = 83)
+//   yaw (float32), pitch (float32)
+// The mobile client sends the yaw and pitch as raw floats, not as the scaled
+// shorts used by the position packets. Store them and re-send the player's
+// position so the other clients rotate the head of the model.
+// ---------------------------------------------------------------------------
+void MobileProtocol::handlePlayerRotation(ui64 sid, const ui8* body, size_t bodyLen)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end() || bodyLen < 8)
+        return;
+
+    float values[2];
+    std::memcpy(values, body, sizeof(values));
+
+    Peer& peer = it->second;
+    peer.yaw = values[0];
+    peer.pitch = values[1];
+
+    if (peer.entityId == 0 || !peer.hasPosition)
+        return;
+
+    // Same shape as broadcastPositionUpdate(), but the player only turned.
+    std::vector<ui8> packet = buildPositionUpdate(
+        peer.entityId, peer.x, peer.y, peer.z, peer.yaw, peer.pitch);
+    for (auto& entry : m_peers)
+    {
+        if (entry.first == sid || entry.second.entityId == 0)
+            continue;
+        if (peer.introducedTo.count(entry.first) == 0)
+            continue;
+        send(entry.first, packet, true);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gun fire (C2S GunFireResult = 33)
+//   origin      (Vector3 float)
+//   direction   (Vector3 float)
+//   result      (int)   raytrace type (0 miss, 2 block, 4 entity, ...)
+//   blockPos    (Vector3i int)
+//   hitPos      (Vector3 float)
+//   targetId    (int)   server entity id of the hit entity (0 if none)
+//   critical    (bool)
+//
+// S2CPacketSyncGunFireResult (70) has the same data plus the shooter and the
+// gun item id. The server does not track the held item, so the gun id is sent
+// as 0; the client still draws the bullet trail and the hit particles.
+// ---------------------------------------------------------------------------
+void MobileProtocol::handleGunFire(ui64 sid, const ui8* body, size_t bodyLen)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end())
+        return;
+    Peer& peer = it->second;
+
+    // 12 + 12 + 4 + 12 + 12 + 4 + 1 = 57 bytes.
+    if (bodyLen < 57)
+    {
+        LogWarn("[MobileGame] gun fire from %llu: short payload (%zu bytes)",
+                (unsigned long long)sid, bodyLen);
+        return;
+    }
+
+    float origin[3];
+    float dir[3];
+    float hit[3];
+    i32 blockPos[3];
+    std::memcpy(origin, body + 0, sizeof(origin));
+    std::memcpy(dir, body + 12, sizeof(dir));
+    i32 result = 0;
+    std::memcpy(&result, body + 24, sizeof(result));
+    std::memcpy(blockPos, body + 28, sizeof(blockPos));
+    std::memcpy(hit, body + 40, sizeof(hit));
+    i32 targetId = 0;
+    std::memcpy(&targetId, body + 52, sizeof(targetId));
+    const bool critical = body[56] != 0;
+
+    std::vector<ui8> pkt;
+    pkt.push_back(0x46); // SyncGunFireResult = 70
+    putSvarint(pkt, (i32)peer.entityId); // shooter server id
+    putSvarint(pkt, 0);                  // gun item id (not tracked)
+    for (float v : origin)
+        putFloat(pkt, v);
+    for (float v : dir)
+        putFloat(pkt, v);
+    putSvarint(pkt, result);
+    for (i32 v : blockPos)
+        putSvarint(pkt, v);
+    for (float v : hit)
+        putFloat(pkt, v);
+    putSvarint(pkt, targetId);
+
+    for (auto& entry : m_peers)
+    {
+        if (entry.first == sid || entry.second.entityId == 0)
+            continue;
+        send(entry.first, pkt, true);
+    }
+
+    LogInfo("[MobileGame] %s gun fire -> relayed (result=%d target=%d critical=%d)",
+            peer.name.c_str(), result, targetId, critical ? 1 : 0);
 }
 
 // S2CPacketUpdateMerchant (id 50):
@@ -1956,13 +2750,58 @@ void MobileProtocol::handleSelectRole(ui64 sid, const ui8* body, size_t len)
     LogInfo("[MobileGame] select role from %s: role=%d (%zu bytes: %s)",
             peer.name.c_str(), role, len, hexDump(body, len).c_str());
 
-    // Fire the Lua event so the game script handles DB load + teleport.
+    // Restore the last saved wallet + inventory before the team loadout runs,
+    // so selecting a team works from the player's saved data. Save first so a
+    // change made since login is not thrown away by the reload.
+    savePlayerData(sid);
+    loadPlayerData(sid);
+    // The wallet is the freshest cash value: every Lua addCurrency goes through
+    // it. The role data the script loads below may be older, so keep this value.
+    const long long walletCash = peer.money;
+
+    // Fire the Lua event so the game script handles DB load + teleport AND
+    // gives the player their team loadout (weapons, items, etc.).
     lua_State* L = LuaEngine::getInstance()->getLuaState();
     if (luaEventBegin(L, "PlayerSelectRoleEvent"))
     {
         lua_pushinteger(L, (lua_Integer)sid);
         lua_pushinteger(L, (lua_Integer)role);
         luaEventEnd(L, 2, 0, "PlayerSelectRoleEvent");
+    }
+
+    // The script sets the currency from its saved role data. If that copy is
+    // older than the wallet (cash bought in the app shop, for example), put the
+    // wallet value back: otherwise the purchase is shown as 0 and saved as 0.
+    if (peer.money != walletCash)
+    {
+        const long long scriptCash = peer.money;
+        peer.money = walletCash;
+        sendCurrency(sid);
+        notifyCurrencyChange(sid);
+        LogInfo("[MobileGame] role select: kept wallet cash %lld for %llu (script had %lld)",
+                walletCash, (unsigned long long)sid, scriptCash);
+    }
+
+    // Sync the inventory to the client so it reflects whatever the Lua
+    // loadout script just gave (or removed). Do NOT wipe inventory here —
+    // that would delete items the Lua script just gave for the new team.
+    sendInventoryTo(sid);
+
+    // If the player was in a vehicle, kick them out when changing teams.
+    if (peer.vehicleId != 0)
+    {
+        auto vit = m_vehicles.find(peer.vehicleId);
+        if (vit != m_vehicles.end())
+        {
+            std::vector<ui8> despawn;
+            despawn.push_back(0x0f); // RemoveEntity = 15
+            putSvarint(despawn, vit->second.entityId);
+            for (auto& entry : m_peers)
+                if (entry.first != sid && entry.second.entityId != 0)
+                    send(entry.first, despawn, true);
+            m_vehicles.erase(vit);
+        }
+        peer.vehicleId = 0;
     }
 
     // The player is fully in the world after choosing a role, so the wallet
@@ -2320,7 +3159,10 @@ void MobileProtocol::handleExchangeItemStack(ui64 sid, const ui8* body, size_t l
         }
         sendLuaChestContents(sid, x, y, z, items);
         if (took)
+        {
             sendInventoryTo(sid);
+            savePlayerData(sid);
+        }
     }
     // Player -> chest needs the player inventory, which the reimplementation
     // does not model, so that direction is ignored instead of corrupting data.
@@ -2822,6 +3664,28 @@ void MobileProtocol::addPlayerMoney(ui64 sid, long long delta)
     if (it == m_peers.end())
         return;
     setPlayerMoney(sid, it->second.money + delta);
+}
+
+// Fire PlayerCurrencyChangeEvent(rakssid, money). The game script answers with
+// player:onMoneyChange(), which copies the wallet into its own money field, so
+// the cash bought in the app shop is also part of the data the script saves.
+void MobileProtocol::notifyCurrencyChange(ui64 sid)
+{
+    auto it = m_peers.find(sid);
+    if (it == m_peers.end() || it->second.inCurrencyNotify)
+        return;
+
+    lua_State* L = LuaEngine::getInstance()->getLuaState();
+    if (!L)
+        return;
+    if (!luaEventBegin(L, "PlayerCurrencyChangeEvent"))
+        return;
+
+    it->second.inCurrencyNotify = true;
+    lua_pushinteger(L, (lua_Integer)sid);
+    lua_pushinteger(L, (lua_Integer)it->second.money);
+    luaEventEnd(L, 2, 0, "PlayerCurrencyChangeEvent");
+    it->second.inCurrencyNotify = false;
 }
 
 long long MobileProtocol::getPlayerMoney(ui64 sid)

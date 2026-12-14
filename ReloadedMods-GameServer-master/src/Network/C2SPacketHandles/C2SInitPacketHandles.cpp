@@ -295,13 +295,30 @@ static void pushEntityProxy(lua_State* L, ui64 rakssid) {
     }, 1);
     lua_setfield(L, -2, "addCurrency");
 
+    // subCurrency: take money away and push the new balance. Clamped at 0 so a
+    // script can never put the wallet into the negative (the client hides the
+    // cash icon when it is negative).
+    lua_pushinteger(L, (lua_Integer)rakssid);
+    lua_pushcclosure(L, [](lua_State* L) -> int {
+        ui64 id = (ui64)lua_tointeger(L, lua_upvalueindex(1));
+        long long delta = (long long)luaL_optinteger(L, 2, 0);
+        auto mp = Server::Instance()->getNetwork()->getMobileProtocol();
+        if (mp) {
+            long long next = mp->getPlayerMoney(id) - delta;
+            if (next < 0) next = 0;
+            mp->setPlayerMoney(id, next);
+        }
+        return 0;
+    }, 1);
+    lua_setfield(L, -2, "subCurrency");
+
     // generic no-op methods
     const char* methods[] = {
         "addNightVisionPotionEffect",
         "removeItem", "setEntityHealth", "heal", "updateExp",
         "getPosition", "getYaw", "setPositionAndRotation", "getSex",
         "isWatchMode", "setAllowFlying", "changeMaxHealth", "getMaxHealth",
-        "getDiamond", "getGold", "subCurrency", "setUnlockedCommodities", "addBackpackCapacity",
+        "getDiamond", "getGold", "setUnlockedCommodities", "addBackpackCapacity",
         "subBackpackCapacity", "resetBackpack", "setArmItem", "fillInvetory",
         "fillEnderInvetory", "addEffect", "removeEffect", "clearEffects",
         "setRespawnPos", "teleportPos", "teleportPosWithYaw", "playSkillEffect", "sendSkillEffect", "getDefence",

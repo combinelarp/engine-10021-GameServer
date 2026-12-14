@@ -16,7 +16,6 @@
 #include "json.hpp"
 #include <unistd.h>
 #include <cstring>
-#include <curl/curl.h>
 
 using json = nlohmann::json;
 
@@ -69,10 +68,6 @@ static void ApplyJson(ServerConfig& cfg, const json& j)
 
 int main(int argc, char** argv)
 {
-    // libcurl must be initialized once before any easy handle is used, even
-    // from a worker thread, or curl_easy_perform crashes.
-    curl_global_init(CURL_GLOBAL_DEFAULT);
-
     ServerConfig cfg;
 
     try {

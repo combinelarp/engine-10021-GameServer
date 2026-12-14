@@ -89,6 +89,9 @@ public:
      void setPlayerMoney(ui64 sid, long long money);
      void addPlayerMoney(ui64 sid, long long delta);
      long long getPlayerMoney(ui64 sid);
+     // Tells the Lua game layer that the wallet cash changed, so its own money
+     // copy (which it saves to the game DB) does not go stale.
+     void notifyCurrencyChange(ui64 sid);
     void addCommodity(int index, int type, const Good& good);
     void changeCommodityList(i32 entityId, ui64 sid, int index);
     void sendUserAttr(ui64 sid);
@@ -129,8 +132,19 @@ public:
         // Team id (1=police, 2=criminal in JailBreak), mirrored to clients via
         // S2CPacketChangePlayerTeam (id 62).
         int teamId = 0;
+        // Vehicle the player is currently driving (0 = on foot). Tracked so we
+        // can broadcast vehicle movement/state to other clients.
+        int vehicleId = 0;
         // In-game money (cash) for JailBreak; mirrored to the client.
         long long money = 0;
+        // Set while PlayerCurrencyChangeEvent runs, so a script that answers by
+        // setting the currency cannot start another event in a loop.
+        bool inCurrencyNotify = false;
+        // Premium currency (BCubes / diamonds). InitMoney grants the starting
+        // balance; it is persisted, deducted by shop purchases and pushed to
+        // the client so the diamond wallet stays in sync.
+        long long diamonds = 0;
+        long long golds = 0;
         // Simple inventory (36 slots, hotbar first). The mobile client shows
         // the shop item only after it receives S2CPacketPlayerInventory (26).
         int invItem[36] = {};
@@ -177,6 +191,9 @@ private:
     // S2CPacketInitMoney (id 69). The client ignores it until its wallet exists,
     // so it is also sent again when the client says its world is ready.
     void sendInitMoney(ui64 sid);
+    // Push the current diamond/gcube wallet to the client (re-sends InitMoney
+    // with the live balance) so diamond purchases are reflected.
+    void sendDiamonds(ui64 sid);
     void sendCurrency(ui64 sid);
     void broadcastNewPlayer(ui64 newSid, Peer& newPeer);
     void notifyNewPeerOfExistingPlayers(ui64 newSid);
@@ -191,6 +208,25 @@ private:
     bool giveItem(Peer& peer, int itemId, int count);
     void handleBuyCommodity(ui64 sid, const ui8* body, size_t bodyLen, bool freeCommodity);
     void handleBuyGoods(ui64 sid, const ui8* body, size_t bodyLen);
+
+    // Vehicle (car) handling. The mobile client sends these on the same pid
+    // numbers as the 2018 C2SPacketType enum.
+    void handleVehicleMovement(ui64 sid, const ui8* body, size_t bodyLen);
+    void handleTakeVehicle(ui64 sid, const ui8* body, size_t bodyLen);
+    void handleLeaveVehicle(ui64 sid, const ui8* body, size_t bodyLen);
+    void handleLockVehicle(ui64 sid, const ui8* body, size_t bodyLen);
+    void handleVehicleAction(ui64 sid, const ui8* body, size_t bodyLen);
+    void handleBuyVehicle(ui64 sid, const ui8* body, size_t bodyLen);
+    void handleSpawnVehicle(ui64 sid, const ui8* body, size_t bodyLen);
+    // C2S SendPlayerRotation (83): the left/right and up/down head angles
+    // as two float32 values. Broadcast them so other players see the head turn.
+    void handlePlayerRotation(ui64 sid, const ui8* body, size_t bodyLen);
+    // C2S GunFireResult (33): relay the shot to the other players as
+    // S2CPacketSyncGunFireResult (70) so they see the bullets and hit effects.
+    void handleGunFire(ui64 sid, const ui8* body, size_t bodyLen);
+    // Save/load the player's wallet + inventory in the local SQLite DB.
+    void savePlayerData(ui64 sid);
+    bool loadPlayerData(ui64 sid);
 
     // expected MTU / position fallbacks
     void getSpawn(int& x, int& y, int& z) const;
@@ -211,6 +247,13 @@ private:
     struct EntitySpawn { int entityId; int type; int param; float x, y, z, yaw; std::string name; };
     std::vector<EntitySpawn> m_entities;
     int m_nextNpcEntityId = 100000;
+
+    // Tracked vehicles spawned by players. Keyed by server entity ID (entId),
+    // which is what the client sends in TakeVehicle/LockVehicle/VehicleMovement
+    // (via DataCache::getServerId).
+    struct Vehicle { int entityId = 0; int carId = 0; ui64 ownerSid = 0; float x = 0, y = 0, z = 0, yaw = 0; bool locked = false; };
+    std::map<int, Vehicle> m_vehicles;
+    int m_nextVehicleEntityId = 50000;
 
     // S2CEntitySpawnCommonPacket (S2CPacketType::SpawnVehicle, id 11).
     std::vector<ui8> buildSpawnCommon(int entityId, int type, float x, float y,

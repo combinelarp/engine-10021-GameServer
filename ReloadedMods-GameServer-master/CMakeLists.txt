@@ -36,5 +36,4 @@ target_link_libraries(bgserver
     pthread
     lua5.1
     sqlite3
-    curl
 )

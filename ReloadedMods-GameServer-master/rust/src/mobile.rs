@@ -932,11 +932,13 @@ impl MobileProtocol {
             ID_PLAYER_ACTION => MobileProtocol::handle_player_action(mp, sid, body),
             ID_ANIMATE => {}
             0x2c => MobileProtocol::handle_select_role(mp, sid, body),
+            0x13 => MobileProtocol::handle_use_item(mp, sid, body),
+            0x23 => MobileProtocol::handle_use_throwable_item(mp, sid, body),
             0x04 => {
                 let blocks: Vec<ScriptedBlock> = (*mp).scripted_blocks.clone();
                 for b in &blocks {
                     let pkt = build_block_update(b.x, b.y, b.z, b.id, b.meta);
-                    MobileProtocol::send(mp, sid, &pkt, true);
+                    MobileProtocol::send(mp, sid, &pkt, false);
                 }
                 MobileProtocol::send_shop_to(mp, sid);
                 MobileProtocol::send_inventory_to(mp, sid);
@@ -1026,13 +1028,7 @@ impl MobileProtocol {
                 MobileProtocol::send(mp, sid, &pong, true);
             }
             _ => {
-                crate::log::info(&format!(
-                    "[MobileGame] unhandled C2S 0x{:02x} from {} ({} bytes): {}",
-                    pid,
-                    sid,
-                    data.len(),
-                    hex_dump(data)
-                ));
+                // silently drop unrecognized C2S packets
             }
         }
     }
@@ -1250,7 +1246,7 @@ impl MobileProtocol {
         let blocks = (*mp).scripted_blocks.clone();
         for b in &blocks {
             let pkt = build_block_update(b.x, b.y, b.z, b.id, b.meta);
-            MobileProtocol::send(mp, sid, &pkt, true);
+            MobileProtocol::send(mp, sid, &pkt, false);
         }
         if !blocks.is_empty() {
             crate::log::info(&format!(
@@ -1629,7 +1625,7 @@ impl MobileProtocol {
         let merchants = (*mp).merchants.clone();
         for m in &merchants {
             let pkt = build_spawn_common(m.entity_id, 11, m.x, m.y, m.z, m.yaw, 0);
-            MobileProtocol::send(mp, sid, &pkt, true);
+            MobileProtocol::send(mp, sid, &pkt, false);
             MobileProtocol::send_merchant_shop_to(mp, sid, m.entity_id, -1);
         }
         if !merchants.is_empty() {
@@ -1690,7 +1686,7 @@ impl MobileProtocol {
         let entities = (*mp).entities.clone();
         for e in &entities {
             let pkt = build_spawn_common(e.entity_id, e.ty, e.x, e.y, e.z, e.yaw, e.param);
-            MobileProtocol::send(mp, sid, &pkt, true);
+            MobileProtocol::send(mp, sid, &pkt, false);
         }
         if !entities.is_empty() {
             crate::log::info(&format!(
@@ -2598,6 +2594,83 @@ impl MobileProtocol {
         for s in targets {
             MobileProtocol::send(mp, s, &pkt, true);
         }
+    }
+
+    pub unsafe fn handle_use_throwable_item(mp: *mut Self, sid: u64, body: &[u8]) {
+        let mut off = 0usize;
+        let item_id = get_svarint(body, &mut off).unwrap_or(0);
+        let peer_name = (*mp).peers.get(&sid).map(|p| p.name.clone()).unwrap_or_default();
+        let entity_id = (*mp).peers.get(&sid).map(|p| p.entity_id).unwrap_or(0);
+        let (px, py, pz) = (*mp)
+            .peers
+            .get(&sid)
+            .map(|p| (p.x, p.y, p.z))
+            .unwrap_or((0.0, 0.0, 0.0));
+        crate::log::info(&format!(
+            "[MobileGame] UseThrowableItem from {} item={} at ({:.1},{:.1},{:.1})",
+            sid, item_id, px, py, pz
+        ));
+        // Fire Lua event so scripts can handle grenade damage/explosion.
+        let allowed = crate::lua::fire_event_throwable_item(sid, item_id);
+        if !allowed {
+            crate::log::info(&format!(
+                "[MobileGame] UseThrowableItem denied by Lua for {} item={}",
+                sid, item_id
+            ));
+            return;
+        }
+        // Relay the packet to all other players so they see the grenade.
+        let mut pkt = Vec::new();
+        pkt.push(0x23);
+        pkt.extend_from_slice(body);
+        let sids: Vec<u64> = (*mp)
+            .peers
+            .iter()
+            .filter(|(s, p)| **s != sid && p.entity_id != 0)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in sids {
+            MobileProtocol::send(mp, s, &pkt, true);
+        }
+        let _ = (entity_id, peer_name);
+    }
+
+    pub unsafe fn handle_use_item(mp: *mut Self, sid: u64, body: &[u8]) {
+        let mut off = 0usize;
+        let item_id = get_svarint(body, &mut off).unwrap_or(0);
+        let peer_name = (*mp).peers.get(&sid).map(|p| p.name.clone()).unwrap_or_default();
+        let (px, py, pz) = (*mp)
+            .peers
+            .get(&sid)
+            .map(|p| (p.x, p.y, p.z))
+            .unwrap_or((0.0, 0.0, 0.0));
+        crate::log::info(&format!(
+            "[MobileGame] UseItem from {} item={} at ({:.1},{:.1},{:.1})",
+            sid, item_id, px, py, pz
+        ));
+        // Fire Lua event so scripts can handle item use.
+        let allowed = crate::lua::fire_event_common_item(sid, item_id);
+        if !allowed {
+            crate::log::info(&format!(
+                "[MobileGame] UseItem denied by Lua for {} item={}",
+                sid, item_id
+            ));
+            return;
+        }
+        // Relay the packet to all other players.
+        let mut pkt = Vec::new();
+        pkt.push(0x13);
+        pkt.extend_from_slice(body);
+        let sids: Vec<u64> = (*mp)
+            .peers
+            .iter()
+            .filter(|(s, p)| **s != sid && p.entity_id != 0)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in sids {
+            MobileProtocol::send(mp, s, &pkt, true);
+        }
+        let _ = peer_name;
     }
 
     pub unsafe fn handle_gun_fire(mp: *mut Self, sid: u64, body: &[u8]) {

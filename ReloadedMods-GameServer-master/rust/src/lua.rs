@@ -47,6 +47,44 @@ pub fn fire_event_ints(name: &str, args: &[i64]) {
     }
 }
 
+pub fn fire_event_throwable_item(sid: u64, item_id: i32) -> bool {
+    let l = lua();
+    let Some(f) = event_callback(l, "PlayerUseThrowableItemEvent") else { return true };
+    let args: MultiValue = vec![Value::Integer(item_id as i64)].into_iter().collect();
+    match f.call::<Value>(args) {
+        Ok(v) => match v {
+            Value::Boolean(b) => b,
+            Value::Nil => true,
+            Value::Integer(i) => i != 0,
+            Value::Number(n) => n != 0.0,
+            _ => true,
+        },
+        Err(e) => {
+            log_err("PlayerUseThrowableItemEvent", &e.to_string());
+            true
+        }
+    }
+}
+
+pub fn fire_event_common_item(sid: u64, item_id: i32) -> bool {
+    let l = lua();
+    let Some(f) = event_callback(l, "PlayerUseCommonItemEvent") else { return true };
+    let args: MultiValue = vec![Value::Integer(item_id as i64)].into_iter().collect();
+    match f.call::<Value>(args) {
+        Ok(v) => match v {
+            Value::Boolean(b) => b,
+            Value::Nil => true,
+            Value::Integer(i) => i != 0,
+            Value::Number(n) => n != 0.0,
+            _ => true,
+        },
+        Err(e) => {
+            log_err("PlayerUseCommonItemEvent", &e.to_string());
+            true
+        }
+    }
+}
+
 pub fn fire_event_door(entity_id: i32, x: i32, y: i32, z: i32) {
     let l = lua();
     let Some(f) = event_callback(l, "PlayerOpenDoorEvent") else { return };
@@ -752,6 +790,7 @@ fn register_event_tables(l: &Lua) -> mlua::Result<()> {
         "PlayerExchangeItemEvent",
         "PlayerChangeItemInHandEvent",
         "PlayerUseThrowableItemEvent",
+        "PlayerUseCommonItemEvent",
         "PlayerReadyEvent",
         "GetDataFromDBEvent",
         "PlayerSelectRoleEvent",

@@ -14,6 +14,8 @@ Build
 Bin
 # ai shit
 .freebuff
+cargo.lock
+Cargo.lock
 
 # CLion
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can

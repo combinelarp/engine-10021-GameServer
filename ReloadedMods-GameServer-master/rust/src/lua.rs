@@ -69,7 +69,9 @@ pub fn fire_event_throwable_item(sid: u64, item_id: i32) -> bool {
 pub fn fire_event_common_item(sid: u64, item_id: i32) -> bool {
     let l = lua();
     let Some(f) = event_callback(l, "PlayerUseCommonItemEvent") else { return true };
-    let args: MultiValue = vec![Value::Integer(item_id as i64)].into_iter().collect();
+    let args: MultiValue = vec![Value::Integer(sid as i64), Value::Integer(item_id as i64)]
+        .into_iter()
+        .collect();
     match f.call::<Value>(args) {
         Ok(v) => match v {
             Value::Boolean(b) => b,
@@ -304,12 +306,75 @@ fn db_get(user_id: i64, sub_key: i32, game_type: &str) -> String {
 fn push_inventory_proxy(l: &Lua, sid: u64) -> mlua::Result<Table> {
     let t = l.create_table()?;
     let noop = make_noop(l);
-    let _ = t.set("getItemNum", noop.clone());
-    let _ = t.set("removeItem", noop.clone());
     let _ = t.set("getInventoryEnderChest", noop.clone());
-    let _ = t.set("setItemStackInfo", noop.clone());
-    let _ = t.set("setItem", noop.clone());
-    let _ = t.set("getItem", noop.clone());
+
+    let get_item_num = l.create_function(move |_, args: MultiValue| -> mlua::Result<i64> {
+        let base = if matches!(args.get(0), Some(Value::Table(_))) { 1 } else { 0 };
+        let item_id = arg_i64(&args, base, 0) as i32;
+        let mp = crate::mobile::mp();
+        let n = if mp.is_null() {
+            0
+        } else {
+            unsafe { MobileProtocol::inventory_item_count(mp, sid, item_id) }
+        };
+        Ok(n as i64)
+    })?;
+    let _ = t.set("getItemNum", get_item_num);
+
+    let remove_item = l.create_function(move |_, args: MultiValue| -> mlua::Result<()> {
+        let base = if matches!(args.get(0), Some(Value::Table(_))) { 1 } else { 0 };
+        let item_id = arg_i64(&args, base, 0) as i32;
+        let mut num = arg_i64(&args, base + 1, 1) as i32;
+        if num <= 0 {
+            num = 1;
+        }
+        let mp = crate::mobile::mp();
+        if !mp.is_null() && item_id != 0 {
+            unsafe {
+                MobileProtocol::remove_item_from_inventory(mp, sid, item_id, num);
+                MobileProtocol::send_inventory_to(mp, sid);
+                MobileProtocol::save_player_data(mp, sid);
+            }
+        }
+        Ok(())
+    })?;
+    let _ = t.set("removeItem", remove_item);
+
+    let get_item = l.create_function(move |l, args: MultiValue| -> mlua::Result<Table> {
+        let base = if matches!(args.get(0), Some(Value::Table(_))) { 1 } else { 0 };
+        let slot = arg_i64(&args, base, -1) as i32;
+        let mp = crate::mobile::mp();
+        let (id, _meta, num, bullets) = if mp.is_null() {
+            (0, 0, 0, 0)
+        } else {
+            unsafe { MobileProtocol::inventory_stack_info(mp, sid, slot) }
+        };
+        let t = l.create_table()?;
+        t.set("id", id)?;
+        t.set("meta", 0)?;
+        t.set("num", num)?;
+        t.set("bullets", bullets)?;
+        Ok(t)
+    })?;
+    let _ = t.set("getItem", get_item);
+
+    let set_item = l.create_function(move |_, args: MultiValue| -> mlua::Result<()> {
+        let base = if matches!(args.get(0), Some(Value::Table(_))) { 1 } else { 0 };
+        let slot = arg_i64(&args, base, -1) as i32;
+        let id = arg_i64(&args, base + 1, 0) as i32;
+        let num = arg_i64(&args, base + 2, 0) as i32;
+        let mp = crate::mobile::mp();
+        if !mp.is_null() {
+            unsafe {
+                MobileProtocol::set_inventory_slot(mp, sid, slot, id, num);
+                MobileProtocol::send_inventory_to(mp, sid);
+                MobileProtocol::save_player_data(mp, sid);
+            }
+        }
+        Ok(())
+    })?;
+    let _ = t.set("setItem", set_item);
+    let _ = t.set("setItemStackInfo", make_noop(l));
 
     let add = l.create_function(move |_, args: MultiValue| -> mlua::Result<()> {
         let base = if matches!(args.get(0), Some(Value::Table(_))) { 1 } else { 0 };
@@ -323,6 +388,7 @@ fn push_inventory_proxy(l: &Lua, sid: u64) -> mlua::Result<Table> {
             unsafe {
                 MobileProtocol::give_item_to(mp, sid, item_id, count);
                 MobileProtocol::send_inventory_to(mp, sid);
+                MobileProtocol::save_player_data(mp, sid);
             }
         }
         Ok(())
@@ -352,6 +418,7 @@ fn push_inventory_proxy(l: &Lua, sid: u64) -> mlua::Result<Table> {
                     unsafe {
                         MobileProtocol::give_item_to(mp, sid, item_id, count);
                         MobileProtocol::send_inventory_to(mp, sid);
+                        MobileProtocol::save_player_data(mp, sid);
                     }
                 }
             }
@@ -372,6 +439,7 @@ fn push_inventory_proxy(l: &Lua, sid: u64) -> mlua::Result<Table> {
             unsafe {
                 MobileProtocol::give_item_to(mp, sid, item_id, count);
                 MobileProtocol::send_inventory_to(mp, sid);
+                MobileProtocol::save_player_data(mp, sid);
             }
         }
         Ok(())
@@ -384,17 +452,27 @@ fn push_inventory_proxy(l: &Lua, sid: u64) -> mlua::Result<Table> {
             unsafe {
                 MobileProtocol::clear_inventory(mp, sid);
                 MobileProtocol::send_inventory_to(mp, sid);
+                MobileProtocol::save_player_data(mp, sid);
             }
         }
         Ok(())
     })?;
     let _ = t.set("clear", clear);
 
-    let stack_info = l.create_function(|l, _: MultiValue| -> mlua::Result<Table> {
+    let stack_info = l.create_function(move |l, args: MultiValue| -> mlua::Result<Table> {
+        let base = if matches!(args.get(0), Some(Value::Table(_))) { 1 } else { 0 };
+        let slot = arg_i64(&args, base, -1) as i32;
+        let mp = crate::mobile::mp();
+        let (id, _meta, num, bullets) = if mp.is_null() {
+            (0, 0, 0, 0)
+        } else {
+            unsafe { MobileProtocol::inventory_stack_info(mp, sid, slot) }
+        };
         let t = l.create_table()?;
-        t.set("id", 0)?;
+        t.set("id", id)?;
         t.set("meta", 0)?;
-        t.set("num", 0)?;
+        t.set("num", num)?;
+        t.set("bullets", bullets)?;
         Ok(t)
     })?;
     let _ = t.set("getItemStackInfo", stack_info);
@@ -447,6 +525,7 @@ fn push_entity_proxy(l: &Lua, sid: u64) -> mlua::Result<Table> {
             unsafe {
                 MobileProtocol::give_item_to(mp, sid, item_id, count);
                 MobileProtocol::send_inventory_to(mp, sid);
+                MobileProtocol::save_player_data(mp, sid);
             }
         }
         Ok(())
@@ -466,6 +545,7 @@ fn push_entity_proxy(l: &Lua, sid: u64) -> mlua::Result<Table> {
             unsafe {
                 MobileProtocol::give_gun_item_to(mp, sid, item_id, count, bullets);
                 MobileProtocol::send_inventory_to(mp, sid);
+                MobileProtocol::save_player_data(mp, sid);
             }
         }
         Ok(())
@@ -492,6 +572,7 @@ fn push_entity_proxy(l: &Lua, sid: u64) -> mlua::Result<Table> {
             unsafe {
                 MobileProtocol::clear_inventory(mp, sid);
                 MobileProtocol::send_inventory_to(mp, sid);
+                MobileProtocol::save_player_data(mp, sid);
             }
         }
         Ok(())
@@ -629,10 +710,48 @@ fn push_entity_proxy(l: &Lua, sid: u64) -> mlua::Result<Table> {
     })?;
     let _ = t.set("getGold", get_gold);
 
+    let get_held = l.create_function(move |_, _: MultiValue| -> mlua::Result<i64> {
+        let mp = crate::mobile::mp();
+        Ok(if mp.is_null() {
+            0
+        } else {
+            unsafe { MobileProtocol::held_item_of(mp, sid) as i64 }
+        })
+    })?;
+    let _ = t.set("getHeldItemId", get_held);
+
+    let get_item_num_by_id = l.create_function(move |_, args: MultiValue| -> mlua::Result<i64> {
+        let item_id = arg_i64(&args, 0, 0) as i32;
+        let mp = crate::mobile::mp();
+        Ok(if mp.is_null() {
+            0
+        } else {
+            unsafe { MobileProtocol::inventory_item_count(mp, sid, item_id) as i64 }
+        })
+    })?;
+    let _ = t.set("getItemNumById", get_item_num_by_id);
+
+    let remove_item_ent = l.create_function(move |_, args: MultiValue| -> mlua::Result<()> {
+        let item_id = arg_i64(&args, 0, 0) as i32;
+        let mut num = arg_i64(&args, 1, 1) as i32;
+        if num <= 0 {
+            num = 1;
+        }
+        let mp = crate::mobile::mp();
+        if !mp.is_null() && item_id != 0 {
+            unsafe {
+                MobileProtocol::remove_item_from_inventory(mp, sid, item_id, num);
+                MobileProtocol::send_inventory_to(mp, sid);
+                MobileProtocol::save_player_data(mp, sid);
+            }
+        }
+        Ok(())
+    })?;
+    let _ = t.set("removeItem", remove_item_ent);
+
     let noop = make_noop(l);
     for name in [
         "addNightVisionPotionEffect",
-        "removeItem",
         "setEntityHealth",
         "heal",
         "updateExp",
@@ -684,8 +803,6 @@ fn push_entity_proxy(l: &Lua, sid: u64) -> mlua::Result<Table> {
         "setSpeedAdditionLevel",
         "changeSwitchableProps",
         "changeUpgradeProps",
-        "getItemNumById",
-        "getHeldItemId",
         "getFoodLevel",
         "setFoodLevel",
         "setShowName",

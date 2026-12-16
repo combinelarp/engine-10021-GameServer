@@ -52,6 +52,7 @@ impl Default for Peer {
             inv_count: [0; 36],
             inv_clip: [0; 36],
             inv_total: [0; 36],
+            held_item: 0,
             shop_sent: false,
             face_id: 0,
             hair_id: 0,
@@ -110,6 +111,7 @@ pub struct Peer {
     pub inv_count: [i32; 36],
     pub inv_clip: [i32; 36],
     pub inv_total: [i32; 36],
+    pub held_item: i32,
     pub shop_sent: bool,
     pub face_id: i32,
     pub hair_id: i32,
@@ -681,6 +683,47 @@ pub fn build_spawn_common(
     pkt
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn build_spawn_common_full(
+    entity_id: i32,
+    ty: i32,
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    yaw: f32,
+    pitch: f32,
+    param: i32,
+) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    pkt.push(0x0b);
+    put_svarint(&mut pkt, entity_id);
+    put_svarint(&mut pkt, 0);
+    put_svarint(&mut pkt, 0);
+    put_float(&mut pkt, x);
+    put_float(&mut pkt, y);
+    put_float(&mut pkt, z);
+    put_float(&mut pkt, vx);
+    put_float(&mut pkt, vy);
+    put_float(&mut pkt, vz);
+    put_float(&mut pkt, pitch);
+    put_float(&mut pkt, yaw);
+    put_svarint(&mut pkt, 0);
+    put_svarint(&mut pkt, ty);
+    put_svarint(&mut pkt, param);
+    put_uvarint(&mut pkt, 0);
+    put_uvarint(&mut pkt, 0);
+    put_svarint(&mut pkt, 0);
+    put_svarint(&mut pkt, 0);
+    put_svarint(&mut pkt, 0);
+    put_uvarint(&mut pkt, 0);
+    put_uvarint(&mut pkt, 0);
+    put_uvarint(&mut pkt, 0);
+    pkt
+}
+
 fn chest_key(x: i32, y: i32, z: i32) -> String {
     format!("{},{},{}", x, y, z)
 }
@@ -932,6 +975,10 @@ impl MobileProtocol {
             ID_PLAYER_ACTION => MobileProtocol::handle_player_action(mp, sid, body),
             ID_ANIMATE => {}
             0x2c => MobileProtocol::handle_select_role(mp, sid, body),
+            0x0d => MobileProtocol::handle_swap_item_position(mp, sid, body),
+            0x0e => MobileProtocol::handle_drop_item_position(mp, sid, body),
+            0x0f | 0x10 => MobileProtocol::handle_armor_change(mp, sid, body),
+            0x11 => MobileProtocol::handle_change_item_in_hand(mp, sid, body),
             0x13 => MobileProtocol::handle_use_item(mp, sid, body),
             0x23 => MobileProtocol::handle_use_throwable_item(mp, sid, body),
             0x04 => {
@@ -1841,6 +1888,100 @@ impl MobileProtocol {
         (0..36).any(|s| peer.inv_item[s] != 0 && peer.inv_count[s] > 0)
     }
 
+    pub unsafe fn inventory_item_count(mp: *mut Self, sid: u64, item_id: i32) -> i32 {
+        let Some(peer) = (*mp).peers.get(&sid) else { return 0 };
+        let mut total = 0;
+        for slot in 0..36 {
+            if peer.inv_item[slot] == item_id && peer.inv_count[slot] > 0 {
+                total += peer.inv_count[slot];
+            }
+        }
+        total
+    }
+
+    pub unsafe fn remove_item_from_inventory(mp: *mut Self, sid: u64, item_id: i32, mut count: i32) -> i32 {
+        if count <= 0 {
+            return 0;
+        }
+        let Some(peer) = (*mp).peers.get_mut(&sid) else { return 0 };
+        let mut removed = 0;
+        for slot in 0..36 {
+            if count <= 0 {
+                break;
+            }
+            if peer.inv_item[slot] == item_id && peer.inv_count[slot] > 0 {
+                let take = peer.inv_count[slot].min(count);
+                peer.inv_count[slot] -= take;
+                count -= take;
+                removed += take;
+                if peer.inv_count[slot] <= 0 {
+                    peer.inv_item[slot] = 0;
+                    peer.inv_count[slot] = 0;
+                    peer.inv_clip[slot] = 0;
+                    peer.inv_total[slot] = 0;
+                }
+            }
+        }
+        removed
+    }
+
+    pub unsafe fn inventory_stack_info(mp: *mut Self, sid: u64, slot: i32) -> (i32, i32, i32, i32) {
+        let Some(peer) = (*mp).peers.get(&sid) else {
+            return (0, 0, 0, 0);
+        };
+        if !(0..36).contains(&slot) {
+            return (0, 0, 0, 0);
+        }
+        let s = slot as usize;
+        let id = peer.inv_item[s];
+        if id == 0 || peer.inv_count[s] <= 0 {
+            return (0, 0, 0, 0);
+        }
+        let bullets = if peer.inv_clip[s] > 0 {
+            peer.inv_clip[s]
+        } else {
+            peer.inv_total[s]
+        };
+        (id, 0, peer.inv_count[s], bullets)
+    }
+
+    pub unsafe fn set_inventory_slot(mp: *mut Self, sid: u64, slot: i32, item_id: i32, count: i32) {
+        let Some(peer) = (*mp).peers.get_mut(&sid) else { return };
+        if !(0..36).contains(&slot) {
+            return;
+        }
+        let s = slot as usize;
+        if item_id == 0 || count <= 0 {
+            peer.inv_item[s] = 0;
+            peer.inv_count[s] = 0;
+            peer.inv_clip[s] = 0;
+            peer.inv_total[s] = 0;
+        } else {
+            peer.inv_item[s] = item_id;
+            peer.inv_count[s] = count;
+        }
+    }
+
+    pub unsafe fn swap_inventory_slots(mp: *mut Self, sid: u64, a: i32, b: i32) {
+        let Some(peer) = (*mp).peers.get_mut(&sid) else { return };
+        if !(0..36).contains(&a) || !(0..36).contains(&b) || a == b {
+            return;
+        }
+        let (a, b) = (a as usize, b as usize);
+        peer.inv_item.swap(a, b);
+        peer.inv_count.swap(a, b);
+        peer.inv_clip.swap(a, b);
+        peer.inv_total.swap(a, b);
+    }
+
+    pub unsafe fn clear_inventory_slot(mp: *mut Self, sid: u64, slot: i32) {
+        MobileProtocol::set_inventory_slot(mp, sid, slot, 0, 0);
+    }
+
+    pub unsafe fn held_item_of(mp: *mut Self, sid: u64) -> i32 {
+        (*mp).peers.get(&sid).map(|p| p.held_item).unwrap_or(0)
+    }
+
     unsafe fn handle_buy_commodity(mp: *mut Self, sid: u64, body: &[u8], free_commodity: bool) {
         if !(*mp).peers.contains_key(&sid) || body.is_empty() {
             return;
@@ -2596,21 +2737,38 @@ impl MobileProtocol {
         }
     }
 
-    pub unsafe fn handle_use_throwable_item(mp: *mut Self, sid: u64, body: &[u8]) {
-        let mut off = 0usize;
-        let item_id = get_svarint(body, &mut off).unwrap_or(0);
-        let peer_name = (*mp).peers.get(&sid).map(|p| p.name.clone()).unwrap_or_default();
-        let entity_id = (*mp).peers.get(&sid).map(|p| p.entity_id).unwrap_or(0);
-        let (px, py, pz) = (*mp)
-            .peers
-            .get(&sid)
-            .map(|p| (p.x, p.y, p.z))
-            .unwrap_or((0.0, 0.0, 0.0));
+    fn is_throwable_item(item_id: i32) -> bool {
+        matches!(item_id, 262 | 332 | 344 | 373 | 407 | 425 | 500 | 769 | 46)
+    }
+
+    fn throwable_entity_type(item_id: i32) -> i32 {
+        match item_id {
+            262 | 500 => 3,  // Arrow
+            373 => 6,        // Potion
+            332 | 344 => 8,  // Snowball / Egg
+            425 | 769 => 9,  // Grenade
+            407 | 46 => 10,  // TNTThrowable
+            _ => 9,          // default to Grenade
+        }
+    }
+
+    pub unsafe fn handle_use_throwable_item(mp: *mut Self, sid: u64, _body: &[u8]) {
+        let Some(peer) = (*mp).peers.get(&sid).cloned() else { return };
+        let mut item_id = peer.held_item;
+        if !MobileProtocol::is_throwable_item(item_id) {
+            for slot in 0..36 {
+                let id = peer.inv_item[slot];
+                if id != 0 && MobileProtocol::is_throwable_item(id) {
+                    item_id = id;
+                    break;
+                }
+            }
+        }
         crate::log::info(&format!(
-            "[MobileGame] UseThrowableItem from {} item={} at ({:.1},{:.1},{:.1})",
-            sid, item_id, px, py, pz
+            "[MobileGame] UseThrowableItem from {} ({}) item={} at ({:.1},{:.1},{:.1}) yaw={:.1} pitch={:.1}",
+            peer.name, sid, item_id, peer.x, peer.y, peer.z, peer.yaw, peer.pitch
         ));
-        // Fire Lua event so scripts can handle grenade damage/explosion.
+        // Fire Lua event so scripts can allow/deny throwable use.
         let allowed = crate::lua::fire_event_throwable_item(sid, item_id);
         if !allowed {
             crate::log::info(&format!(
@@ -2619,36 +2777,79 @@ impl MobileProtocol {
             ));
             return;
         }
-        // Relay the packet to all other players so they see the grenade.
-        let mut pkt = Vec::new();
-        pkt.push(0x23);
-        pkt.extend_from_slice(body);
+        if peer.entity_id == 0 {
+            return;
+        }
+        // Spawn the throwable entity for everyone (including the thrower) with
+        // S2C EntitySpawnCommon (type 0x0b). The client reads the thrower id
+        // from the param field, yaw/pitch from the rotation fields and the
+        // throw velocity from the velocity field.
+        let ty = MobileProtocol::throwable_entity_type(item_id);
+        let eid = {
+            let id = (*mp).next_entity_id;
+            (*mp).next_entity_id += 1;
+            id
+        };
+        let yaw_r = peer.yaw.to_radians();
+        let pitch_r = peer.pitch.to_radians();
+        let speed = 1.5f32;
+        let vx = -yaw_r.sin() * pitch_r.cos() * speed;
+        let vy = -pitch_r.sin() * speed;
+        let vz = yaw_r.cos() * pitch_r.cos() * speed;
+        let sx = peer.x + yaw_r.cos() * 0.16;
+        let sy = peer.y + 0.1;
+        let sz = peer.z + yaw_r.sin() * 0.16;
+        let pkt = build_spawn_common_full(
+            eid,
+            ty,
+            sx,
+            sy,
+            sz,
+            vx,
+            vy,
+            vz,
+            peer.yaw,
+            peer.pitch,
+            peer.entity_id,
+        );
         let sids: Vec<u64> = (*mp)
             .peers
             .iter()
-            .filter(|(s, p)| **s != sid && p.entity_id != 0)
+            .filter(|(_, p)| p.entity_id != 0)
             .map(|(s, _)| *s)
             .collect();
         for s in sids {
-            MobileProtocol::send(mp, s, &pkt, true);
+            MobileProtocol::send(mp, s, &pkt, false);
         }
-        let _ = (entity_id, peer_name);
+        crate::log::info(&format!(
+            "[MobileGame] -> spawned throwable entity={} type={} owner={} vel=({:.2},{:.2},{:.2}) to {} peer(s)",
+            eid, ty, peer.entity_id, vx, vy, vz,
+            (*mp).peers.values().filter(|p| p.entity_id != 0).count()
+        ));
     }
 
     pub unsafe fn handle_use_item(mp: *mut Self, sid: u64, body: &[u8]) {
+        // C2S UseItem (type 19): useType (int varint), blockPos (3 x int varint),
+        // item id (int varint).
         let mut off = 0usize;
-        let item_id = get_svarint(body, &mut off).unwrap_or(0);
-        let peer_name = (*mp).peers.get(&sid).map(|p| p.name.clone()).unwrap_or_default();
-        let (px, py, pz) = (*mp)
+        let use_type = get_svarint(body, &mut off).unwrap_or(0);
+        let _x = get_svarint(body, &mut off).unwrap_or(0);
+        let _y = get_svarint(body, &mut off).unwrap_or(0);
+        let _z = get_svarint(body, &mut off).unwrap_or(0);
+        let mut item_id = get_svarint(body, &mut off).unwrap_or(0);
+        let (peer_name, px, py, pz, held) = (*mp)
             .peers
             .get(&sid)
-            .map(|p| (p.x, p.y, p.z))
-            .unwrap_or((0.0, 0.0, 0.0));
+            .map(|p| (p.name.clone(), p.x, p.y, p.z, p.held_item))
+            .unwrap_or((String::new(), 0.0, 0.0, 0.0, 0));
+        if item_id == 0 {
+            item_id = held;
+        }
         crate::log::info(&format!(
-            "[MobileGame] UseItem from {} item={} at ({:.1},{:.1},{:.1})",
-            sid, item_id, px, py, pz
+            "[MobileGame] UseItem from {} ({}) useType={} item={} at ({:.1},{:.1},{:.1})",
+            peer_name, sid, use_type, item_id, px, py, pz
         ));
-        // Fire Lua event so scripts can handle item use.
+        // Fire Lua event (rakssid, itemId) so scripts can allow/deny item use.
         let allowed = crate::lua::fire_event_common_item(sid, item_id);
         if !allowed {
             crate::log::info(&format!(
@@ -2657,20 +2858,63 @@ impl MobileProtocol {
             ));
             return;
         }
-        // Relay the packet to all other players.
-        let mut pkt = Vec::new();
-        pkt.push(0x13);
-        pkt.extend_from_slice(body);
-        let sids: Vec<u64> = (*mp)
-            .peers
-            .iter()
-            .filter(|(s, p)| **s != sid && p.entity_id != 0)
-            .map(|(s, _)| *s)
-            .collect();
-        for s in sids {
-            MobileProtocol::send(mp, s, &pkt, true);
-        }
-        let _ = peer_name;
+    }
+
+    pub unsafe fn handle_change_item_in_hand(mp: *mut Self, sid: u64, body: &[u8]) {
+        let mut off = 0usize;
+        let raw = get_svarint(body, &mut off).unwrap_or(0);
+        let Some(peer) = (*mp).peers.get_mut(&sid) else { return };
+        // The client sends either the slot index (0..35) or the item id.
+        let item_id = if (0..36).contains(&raw) && peer.inv_item[raw as usize] != 0 {
+            peer.inv_item[raw as usize]
+        } else {
+            raw
+        };
+        peer.held_item = item_id;
+        let name = peer.name.clone();
+        crate::log::info(&format!(
+            "[MobileGame] change item in hand from {} ({}): raw={} -> item={}",
+            name, sid, raw, item_id
+        ));
+        crate::lua::fire_event_ints(
+            "PlayerChangeItemInHandEvent",
+            &[sid as i64, item_id as i64, 0],
+        );
+    }
+
+    pub unsafe fn handle_swap_item_position(mp: *mut Self, sid: u64, body: &[u8]) {
+        let mut off = 0usize;
+        let Some(a) = get_svarint(body, &mut off) else { return };
+        let Some(b) = get_svarint(body, &mut off) else { return };
+        MobileProtocol::swap_inventory_slots(mp, sid, a, b);
+        MobileProtocol::send_inventory_to(mp, sid);
+        MobileProtocol::save_player_data(mp, sid);
+        crate::log::info(&format!(
+            "[MobileGame] swap item slots from {}: {} <-> {}",
+            sid, a, b
+        ));
+    }
+
+    pub unsafe fn handle_drop_item_position(mp: *mut Self, sid: u64, body: &[u8]) {
+        let mut off = 0usize;
+        let Some(slot) = get_svarint(body, &mut off) else { return };
+        MobileProtocol::clear_inventory_slot(mp, sid, slot);
+        MobileProtocol::send_inventory_to(mp, sid);
+        MobileProtocol::save_player_data(mp, sid);
+        crate::log::info(&format!(
+            "[MobileGame] drop item slot from {}: slot={}",
+            sid, slot
+        ));
+    }
+
+    pub unsafe fn handle_armor_change(mp: *mut Self, sid: u64, body: &[u8]) {
+        let mut off = 0usize;
+        let slot = get_svarint(body, &mut off).unwrap_or(0);
+        MobileProtocol::save_player_data(mp, sid);
+        crate::log::info(&format!(
+            "[MobileGame] armor change from {}: arg={}",
+            sid, slot
+        ));
     }
 
     pub unsafe fn handle_gun_fire(mp: *mut Self, sid: u64, body: &[u8]) {
@@ -2698,7 +2942,8 @@ impl MobileProtocol {
         let target_id = i32::from_le_bytes([body[52], body[53], body[54], body[55]]);
         let mut pkt = vec![0x46];
         put_svarint(&mut pkt, peer.entity_id);
-        put_svarint(&mut pkt, 0);
+        // Gun item id lets the client pick the right shot sound/effect.
+        put_svarint(&mut pkt, peer.held_item);
         for v in origin {
             put_float(&mut pkt, v);
         }

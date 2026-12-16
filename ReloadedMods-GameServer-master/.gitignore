@@ -1,0 +1,25 @@
+# Rust build artifacts
+rust/target/
+
+# C/C++ build artifacts
+build/
+*.o
+*.a
+*.so
+*.dll
+
+# Logs
+*.log
+server.log
+
+# Local tooling
+.freebuff
+
+# IDE
+.idea/
+.vscode/
+*.iml
+CMakeLists.txt.user
+CMakeCache.txt
+CMakeFiles/
+">

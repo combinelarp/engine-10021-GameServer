@@ -204,6 +204,21 @@ pub struct EntitySpawn {
 }
 
 #[derive(Clone, Default)]
+pub struct ActiveGrenade {
+    pub entity_id: i32,
+    pub item_id: i32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub vz: f32,
+    pub created_ms: u64,
+    pub last_ms: u64,
+    pub active: bool,
+}
+
+#[derive(Clone, Default)]
 pub struct Vehicle {
     pub entity_id: i32,
     pub car_id: i32,
@@ -240,6 +255,7 @@ pub struct MobileProtocol {
     pub merchant_commodities: BTreeMap<i32, Vec<GoodsGroup>>,
     pub merchant_commodity_index: BTreeMap<i32, HashMap<u64, i32>>,
     pub open_chests: BTreeMap<String, Vec<ChestItem>>,
+    pub grenades: Vec<ActiveGrenade>,
 }
 
 static mut MP_PTR: *mut MobileProtocol = std::ptr::null_mut();
@@ -285,6 +301,7 @@ impl MobileProtocol {
             merchant_commodities: BTreeMap::new(),
             merchant_commodity_index: BTreeMap::new(),
             open_chests: BTreeMap::new(),
+            grenades: Vec::new(),
         }
     }
 }
@@ -686,6 +703,7 @@ pub fn build_spawn_common(
 #[allow(clippy::too_many_arguments)]
 pub fn build_spawn_common_full(
     entity_id: i32,
+    item_id: i32,
     ty: i32,
     x: f32,
     y: f32,
@@ -700,7 +718,7 @@ pub fn build_spawn_common_full(
     let mut pkt = Vec::new();
     pkt.push(0x0b);
     put_svarint(&mut pkt, entity_id);
-    put_svarint(&mut pkt, 0);
+    put_svarint(&mut pkt, item_id);
     put_svarint(&mut pkt, 0);
     put_float(&mut pkt, x);
     put_float(&mut pkt, y);
@@ -721,6 +739,27 @@ pub fn build_spawn_common_full(
     put_uvarint(&mut pkt, 0);
     put_uvarint(&mut pkt, 0);
     put_uvarint(&mut pkt, 0);
+    pkt
+}
+
+pub fn build_explosion(size: f32, poss: &[(i32, i32, i32)], pos: [f32; 3], motion: [f32; 3], customsize: f32, smoke: bool) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    pkt.push(0x2c);
+    put_float(&mut pkt, size);
+    put_svarint(&mut pkt, poss.len() as i32);
+    for (x, y, z) in poss {
+        put_svarint(&mut pkt, *x);
+        put_svarint(&mut pkt, *y);
+        put_svarint(&mut pkt, *z);
+    }
+    for v in pos {
+        put_float(&mut pkt, v);
+    }
+    for v in motion {
+        put_float(&mut pkt, v);
+    }
+    put_float(&mut pkt, customsize);
+    pkt.push(if smoke { 1 } else { 0 });
     pkt
 }
 
@@ -2790,17 +2829,29 @@ impl MobileProtocol {
             (*mp).next_entity_id += 1;
             id
         };
+        // BMGO ItemGrenade::onItemRightClick + EntityThrowable::setHeadingFromThrower
         let yaw_r = peer.yaw.to_radians();
         let pitch_r = peer.pitch.to_radians();
-        let speed = 1.5f32;
-        let vx = -yaw_r.sin() * pitch_r.cos() * speed;
-        let vy = -pitch_r.sin() * speed;
-        let vz = yaw_r.cos() * pitch_r.cos() * speed;
-        let sx = peer.x + yaw_r.cos() * 0.16;
-        let sy = peer.y + 0.1;
-        let sz = peer.z + yaw_r.sin() * 0.16;
+        let speed = 2.0f32;
+        let mut hx = -yaw_r.sin() * pitch_r.cos();
+        let mut hy = -pitch_r.sin();
+        let mut hz = yaw_r.cos() * pitch_r.cos();
+        let hlen = (hx * hx + hy * hy + hz * hz).sqrt();
+        if hlen > 0.00001 {
+            hx /= hlen;
+            hy /= hlen;
+            hz /= hlen;
+        }
+        let vx = hx * speed;
+        let vy = hy * speed;
+        let vz = hz * speed;
+        // Server EntityGrenade spawns at player position + eye height (1.62).
+        let sx = peer.x;
+        let sy = peer.y + 1.62;
+        let sz = peer.z;
         let pkt = build_spawn_common_full(
             eid,
+            item_id,
             ty,
             sx,
             sy,
@@ -2812,6 +2863,21 @@ impl MobileProtocol {
             peer.pitch,
             peer.entity_id,
         );
+        if ty == 9 {
+            (*mp).grenades.push(ActiveGrenade {
+                entity_id: eid,
+                item_id,
+                x: sx,
+                y: sy,
+                z: sz,
+                vx,
+                vy,
+                vz,
+                created_ms: crate::main_now_ms(),
+                last_ms: crate::main_now_ms(),
+                active: true,
+            });
+        }
         let sids: Vec<u64> = (*mp)
             .peers
             .iter()
@@ -2826,6 +2892,96 @@ impl MobileProtocol {
             eid, ty, peer.entity_id, vx, vy, vz,
             (*mp).peers.values().filter(|p| p.entity_id != 0).count()
         ));
+    }
+
+    pub unsafe fn tick_grenades(mp_raw: *mut Self) {
+        if mp_raw.is_null() {
+            return;
+        }
+        let mp = &mut *mp_raw;
+        let now = crate::main_now_ms();
+        let mut i = 0;
+        while i < mp.grenades.len() {
+            if !mp.grenades[i].active {
+                i += 1;
+                continue;
+            }
+            if now.saturating_sub(mp.grenades[i].last_ms) < 50 {
+                i += 1;
+                continue;
+            }
+            let g = &mut mp.grenades[i];
+            g.last_ms = now;
+            let start = [g.x, g.y, g.z];
+            let end = [g.x + g.vx, g.y + g.vy, g.z + g.vz];
+            let hit = crate::map::ray_trace_blocks(start, end);
+            let despawn = hit.is_some();
+            if let Some(hit_pos) = hit {
+                // EntityGrenade::explode: position.y + height / 16
+                let pos = [hit_pos[0], hit_pos[1] + 0.25 / 16.0, hit_pos[2]];
+                let eid = g.entity_id;
+                let item_id = g.item_id;
+                let sids: Vec<u64> = mp
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| p.entity_id != 0)
+                    .map(|(s, _)| *s)
+                    .collect();
+                if item_id != 758 {
+                    let pkt = build_explosion(4.0, &[], pos, [0.0, 0.0, 0.0], 1.0, true);
+                    for s in &sids {
+                        MobileProtocol::send(mp_raw, *s, &pkt, true);
+                    }
+                }
+                let mut remove = Vec::new();
+                remove.push(0x0f);
+                put_svarint(&mut remove, eid);
+                for s in &sids {
+                    MobileProtocol::send(mp_raw, *s, &remove, true);
+                }
+                mp.grenades[i].active = false;
+                crate::log::info(&format!(
+                    "[MobileGame] grenade {} exploded at ({:.1},{:.1},{:.1})",
+                    eid, pos[0], pos[1], pos[2]
+                ));
+            } else {
+                // EntityThrowable::onUpdate physics
+                g.x = end[0];
+                g.y = end[1];
+                g.z = end[2];
+                g.vx *= 0.99;
+                g.vy *= 0.99;
+                g.vz *= 0.99;
+                g.vy -= 0.03;
+                if g.y < -64.0 {
+                    g.active = false;
+                }
+            }
+            let _ = despawn;
+            i += 1;
+        }
+    }
+
+    pub unsafe fn send_play_sound(mp: *mut Self, target_sid: u64, sound_type: i32) {
+        if mp.is_null() {
+            return;
+        }
+        let mut pkt = Vec::new();
+        pkt.push(0x2b);
+        put_svarint(&mut pkt, sound_type);
+        put_svarint(&mut pkt, 0);
+        if target_sid == 0 {
+            let sids: Vec<u64> = (*mp)
+                .peers
+                .iter()
+                .map(|(s, _)| *s)
+                .collect();
+            for s in sids {
+                MobileProtocol::send(mp, s, &pkt, true);
+            }
+        } else {
+            MobileProtocol::send(mp, target_sid, &pkt, true);
+        }
     }
 
     pub unsafe fn handle_use_item(mp: *mut Self, sid: u64, body: &[u8]) {
@@ -2918,32 +3074,63 @@ impl MobileProtocol {
     }
 
     pub unsafe fn handle_gun_fire(mp: *mut Self, sid: u64, body: &[u8]) {
-        if body.len() < 57 {
-            return;
-        }
-        let Some(peer) = (*mp).peers.get(&sid) else { return };
+        let peer = (*mp).peers.get(&sid).cloned();
+        let Some(peer) = peer else { return };
+        // C2SPacketGunFireResult: all ints/bools are zigzag varints.
+        let mut off = 0usize;
         let mut origin = [0f32; 3];
         let mut dir = [0f32; 3];
         let mut hit = [0f32; 3];
         let mut block_pos = [0i32; 3];
-        for i in 0..3 {
-            let o = i * 4;
-            origin[i] = f32::from_le_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]]);
-            dir[i] = f32::from_le_bytes([body[12 + o], body[13 + o], body[14 + o], body[15 + o]]);
-            block_pos[i] = i32::from_le_bytes([
-                body[28 + o],
-                body[29 + o],
-                body[30 + o],
-                body[31 + o],
-            ]);
-            hit[i] = f32::from_le_bytes([body[40 + o], body[41 + o], body[42 + o], body[43 + o]]);
+        for v in origin.iter_mut() {
+            if off + 4 > body.len() {
+                return;
+            }
+            *v = f32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
+            off += 4;
         }
-        let result = i32::from_le_bytes([body[24], body[25], body[26], body[27]]);
-        let target_id = i32::from_le_bytes([body[52], body[53], body[54], body[55]]);
+        for v in dir.iter_mut() {
+            if off + 4 > body.len() {
+                return;
+            }
+            *v = f32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
+            off += 4;
+        }
+        let Some(result) = get_svarint(body, &mut off) else { return };
+        for v in block_pos.iter_mut() {
+            let Some(x) = get_svarint(body, &mut off) else { return };
+            *v = x;
+        }
+        for v in hit.iter_mut() {
+            if off + 4 > body.len() {
+                return;
+            }
+            *v = f32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
+            off += 4;
+        }
+        let target_id = get_svarint(body, &mut off).unwrap_or(0);
+        let _consume = get_svarint(body, &mut off).unwrap_or(0);
+        let headshot = get_svarint(body, &mut off).unwrap_or(0);
+
+        // Resolve the gun item id from the held item or inventory.
+        let mut gun_item_id = peer.held_item;
+        if gun_item_id == 0 || !(*mp).gun_max_bullet.contains_key(&gun_item_id) {
+            for slot in 0..36 {
+                let id = peer.inv_item[slot];
+                if id != 0 && (*mp).gun_max_bullet.contains_key(&id) {
+                    gun_item_id = id;
+                    break;
+                }
+            }
+        }
+        if gun_item_id == 0 || !(*mp).gun_max_bullet.contains_key(&gun_item_id) {
+            return;
+        }
+
+        // S2CPacketSyncGunFireResult (id 0x46)
         let mut pkt = vec![0x46];
         put_svarint(&mut pkt, peer.entity_id);
-        // Gun item id lets the client pick the right shot sound/effect.
-        put_svarint(&mut pkt, peer.held_item);
+        put_svarint(&mut pkt, gun_item_id);
         for v in origin {
             put_float(&mut pkt, v);
         }
@@ -2958,21 +3145,20 @@ impl MobileProtocol {
             put_float(&mut pkt, v);
         }
         put_svarint(&mut pkt, target_id);
+        put_svarint(&mut pkt, headshot);
+        // BMGO sendPacketToTrackingPlayers(entityId, packet, true)
         let sids: Vec<u64> = (*mp)
             .peers
             .iter()
-            .filter(|(s, p)| **s != sid && p.entity_id != 0)
+            .filter(|(_, p)| p.entity_id != 0)
             .map(|(s, _)| *s)
             .collect();
         for s in sids {
             MobileProtocol::send(mp, s, &pkt, true);
         }
         crate::log::info(&format!(
-            "[MobileGame] {} gun fire -> relayed (result={} target={} critical={})",
-            peer.name,
-            result,
-            target_id,
-            if body[56] != 0 { 1 } else { 0 }
+            "[MobileGame] {} gun fire (gun={} result={} target={} headshot={})",
+            peer.name, gun_item_id, result, target_id, headshot
         ));
     }
 

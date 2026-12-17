@@ -31,4 +31,5 @@ fn main() {
         build.file(file);
     }
     build.compile("raknet_shim");
+    println!("cargo:rustc-link-lib=z");
 }

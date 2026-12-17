@@ -4,6 +4,7 @@ mod db;
 mod log;
 mod lua;
 mod mobile;
+mod map;
 mod net;
 mod tips;
 
@@ -95,6 +96,12 @@ fn main() {
     loop {
         net::tick();
         flush_delayed_blocks();
+        unsafe {
+            let mp = mobile::mp();
+            if !mp.is_null() {
+                mobile::MobileProtocol::tick_grenades(mp);
+            }
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
 }

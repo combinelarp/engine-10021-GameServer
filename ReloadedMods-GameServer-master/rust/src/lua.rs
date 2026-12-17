@@ -1135,7 +1135,15 @@ fn register_host_api(l: &Lua) -> mlua::Result<()> {
 
     host.set(
         "sendPlaySound",
-        l.create_function(|_, _: MultiValue| -> mlua::Result<()> { Ok(()) })?,
+        l.create_function(|_, args: MultiValue| -> mlua::Result<()> {
+            let target = arg_i64(&args, 0, 0) as u64;
+            let sound_type = arg_i64(&args, 1, 0) as i32;
+            let mp = crate::mobile::mp();
+            if !mp.is_null() {
+                unsafe { MobileProtocol::send_play_sound(mp, target, sound_type); }
+            }
+            Ok(())
+        })?,
     )?;
     host.set(
         "sendStartGame",

@@ -76,6 +76,15 @@ impl Default for Peer {
             skin_g: 1.0,
             skin_b: 1.0,
             skin_a: 1.0,
+            health: 20.0,
+            air: 300,
+            food_level: 20,
+            food_saturation: 5.0,
+            food_exhaustion: 0.0,
+            food_timer: 0,
+            food_last_ms: 0,
+            on_ground: true,
+            sprinting: false,
         }
     }
 }
@@ -135,6 +144,15 @@ pub struct Peer {
     pub skin_g: f32,
     pub skin_b: f32,
     pub skin_a: f32,
+    pub health: f32,
+    pub air: i32,
+    pub food_level: i32,
+    pub food_saturation: f32,
+    pub food_exhaustion: f32,
+    pub food_timer: i32,
+    pub food_last_ms: u64,
+    pub on_ground: bool,
+    pub sprinting: bool,
 }
 
 #[derive(Clone, Default)]
@@ -546,7 +564,8 @@ pub fn build_game_info_2018(entity_id: i32, spawn: [i32; 3], game_type: &str) ->
     put_uvarint(&mut out, 0);
     put_svarint(&mut out, 0);
     put_string(&mut out, game_type);
-    put_svarint(&mut out, 0);
+    // This field is m_mainInventorySize for the mobile client.
+    put_svarint(&mut out, 36);
     put_uvarint(&mut out, 0);
     out.extend(std::iter::repeat(0u8).take(128));
     out
@@ -760,6 +779,23 @@ pub fn build_explosion(size: f32, poss: &[(i32, i32, i32)], pos: [f32; 3], motio
     }
     put_float(&mut pkt, customsize);
     pkt.push(if smoke { 1 } else { 0 });
+    pkt
+}
+
+pub fn build_update_attribute(
+    entity_id: i32,
+    health: f32,
+    air: i32,
+    food_level: i32,
+    food_saturation: f32,
+) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    pkt.push(17);
+    put_svarint(&mut pkt, entity_id);
+    put_float(&mut pkt, health);
+    put_svarint(&mut pkt, air);
+    put_svarint(&mut pkt, food_level);
+    put_float(&mut pkt, food_saturation);
     pkt
 }
 
@@ -1030,7 +1066,7 @@ impl MobileProtocol {
                 MobileProtocol::send_inventory_to(mp, sid);
                 MobileProtocol::send_currency(mp, sid);
                 crate::log::info(&format!(
-                    "[MobileGame] client ready from {} -> re-sent {} blocks, shop+inventory+cash",
+                    "[MobileGame] client ready from {} -> re-sent {} blocks, shop+logic+inventory+cash",
                     sid,
                     blocks.len()
                 ));
@@ -1345,6 +1381,7 @@ impl MobileProtocol {
         MobileProtocol::send_entities_to(mp, sid);
         MobileProtocol::send_shop_to(mp, sid);
         MobileProtocol::send_init_money(mp, sid);
+        MobileProtocol::send_update_attribute(mp, sid);
     }
 
     unsafe fn handle_position(mp: *mut Self, sid: u64, body: &[u8]) {
@@ -1362,6 +1399,8 @@ impl MobileProtocol {
             values[i] = f32::from_le_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]]);
         }
         let (x, y, z, yaw, pitch) = (values[0], values[1], values[2], values[3], values[4]);
+        // C2SPacketPlayerMovement: onGround, moving, rotating follow the floats.
+        let on_ground = if body.len() >= 22 { body[21] != 0 } else { true };
         let send_shop = {
             let peer = (*mp).peers.entry(sid).or_default();
             let s = !peer.shop_sent && peer.entity_id != 0;
@@ -1382,12 +1421,38 @@ impl MobileProtocol {
         }
         let (entity_id, name, introduced, has_pos) = {
             let peer = (*mp).peers.entry(sid).or_default();
+            let had_pos = peer.has_position;
+            let old_x = peer.x;
+            let old_y = peer.y;
+            let old_z = peer.z;
+            let old_on_ground = peer.on_ground;
+            let sprinting = peer.sprinting;
             peer.x = x;
             peer.y = y;
             peer.z = z;
             peer.yaw = yaw;
             peer.pitch = pitch;
             peer.has_position = true;
+            if had_pos {
+                let dx = x - old_x;
+                let dy = y - old_y;
+                let dz = z - old_z;
+                let horiz = (dx * dx + dz * dz).sqrt();
+                // Teleports should not add exhaustion.
+                if horiz < 10.0 {
+                    // BMGO ClientPeer::movePlayer: jump exhaustion
+                    if old_on_ground && !on_ground && dy > 0.0 {
+                        peer.food_exhaustion += if sprinting { 0.8 } else { 0.2 };
+                    }
+                    // BMGO EntityPlayer::addMovementStat
+                    let amount = (horiz * 100.0).round() as f32;
+                    if on_ground && amount > 0.0 {
+                        let factor = if sprinting { 0.099999994 } else { 0.01 };
+                        peer.food_exhaustion += factor * amount * 0.01;
+                    }
+                }
+            }
+            peer.on_ground = on_ground;
             (peer.entity_id, peer.name.clone(), peer.introduced_to.clone(), peer.entity_id != 0)
         };
         if !has_pos {
@@ -2819,6 +2884,38 @@ impl MobileProtocol {
         if peer.entity_id == 0 {
             return;
         }
+        // BMGO ItemGrenade::onItemRightClick -> inventory->consumeInventoryItem(itemID)
+        let consumed = {
+            if let Some(p) = (*mp).peers.get_mut(&sid) {
+                let mut used_slot: Option<usize> = None;
+                for slot in 0..36 {
+                    if p.inv_item[slot] == item_id && p.inv_count[slot] > 0 {
+                        used_slot = Some(slot);
+                        break;
+                    }
+                }
+                if let Some(slot) = used_slot {
+                    p.inv_count[slot] -= 1;
+                    if p.inv_count[slot] <= 0 {
+                        p.inv_item[slot] = 0;
+                        p.inv_count[slot] = 0;
+                        p.inv_clip[slot] = 0;
+                        p.inv_total[slot] = 0;
+                        if p.held_item == item_id {
+                            p.held_item = 0;
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if consumed {
+            MobileProtocol::send_inventory_to(mp, sid);
+        }
         // Spawn the throwable entity for everyone (including the thrower) with
         // S2C EntitySpawnCommon (type 0x0b). The client reads the thrower id
         // from the param field, yaw/pitch from the rotation fields and the
@@ -2892,6 +2989,88 @@ impl MobileProtocol {
             eid, ty, peer.entity_id, vx, vy, vz,
             (*mp).peers.values().filter(|p| p.entity_id != 0).count()
         ));
+    }
+
+    pub unsafe fn send_update_attribute(mp: *mut Self, sid: u64) {
+        let Some(p) = (*mp).peers.get(&sid) else { return };
+        if p.entity_id == 0 {
+            return;
+        }
+        let pkt = build_update_attribute(
+            p.entity_id,
+            p.health,
+            p.air,
+            p.food_level,
+            p.food_saturation,
+        );
+        MobileProtocol::send(mp, sid, &pkt, true);
+    }
+
+    // BMGO FoodStats::onUpdate, called once per player tick (50 ms).
+    pub unsafe fn tick_hunger(mp_raw: *mut Self) {
+        if mp_raw.is_null() {
+            return;
+        }
+        let mp = &mut *mp_raw;
+        let now = crate::main_now_ms();
+        let sids: Vec<u64> = mp.peers.keys().copied().collect();
+        for sid in sids {
+            let Some(p) = mp.peers.get_mut(&sid) else { continue };
+            if p.entity_id == 0 || !p.has_position {
+                continue;
+            }
+            if p.food_last_ms == 0 {
+                p.food_last_ms = now;
+                continue;
+            }
+            if now.saturating_sub(p.food_last_ms) < 50 {
+                continue;
+            }
+            p.food_last_ms = now;
+            let old_food = p.food_level;
+            let old_sat = p.food_saturation;
+            let old_health = p.health;
+            if p.food_exhaustion > 4.0 {
+                p.food_exhaustion -= 4.0;
+                if p.food_saturation > 0.0 {
+                    p.food_saturation = (p.food_saturation - 1.0).max(0.0);
+                } else {
+                    p.food_level = (p.food_level - 1).max(0);
+                }
+            }
+            if p.food_level >= 18 && p.health > 0.0 && p.health < 20.0 {
+                p.food_timer += 1;
+                if p.food_timer >= 80 {
+                    p.health = (p.health + 1.0).min(20.0);
+                    p.food_exhaustion += 3.0;
+                    p.food_timer = 0;
+                }
+            } else if p.food_level <= 0 {
+                p.food_timer += 1;
+                if p.food_timer >= 80 {
+                    // World difficulty is 0 in BMGO, so starve only above 10 HP.
+                    if p.health > 10.0 {
+                        p.health = (p.health - 1.0).max(0.0);
+                    }
+                    p.food_timer = 0;
+                }
+            } else {
+                p.food_timer = 0;
+            }
+            let changed = p.food_level != old_food
+                || (p.food_saturation - old_sat).abs() > 0.0001
+                || (p.health - old_health).abs() > 0.0001;
+            if changed {
+                let pkt = build_update_attribute(
+                    p.entity_id,
+                    p.health,
+                    p.air,
+                    p.food_level,
+                    p.food_saturation,
+                );
+                MobileProtocol::send(mp_raw, sid, &pkt, true);
+            }
+        }
     }
 
     pub unsafe fn tick_grenades(mp_raw: *mut Self) {
@@ -3013,6 +3192,105 @@ impl MobileProtocol {
                 sid, item_id
             ));
             return;
+        }
+        // BMGO: useType 0 (ITEM_USE_TYPE_EASTABLE) eats the held food item.
+        if use_type == 0 {
+            let food_item = if MobileProtocol::food_stats(item_id).is_some() {
+                item_id
+            } else if MobileProtocol::food_stats(held).is_some() {
+                held
+            } else {
+                0
+            };
+            if let Some((heal, sat_mod)) = MobileProtocol::food_stats(food_item) {
+                let mut ate = false;
+                if let Some(p) = (*mp).peers.get_mut(&sid) {
+                    // canEat: only golden apple can be eaten with a full bar.
+                    let client_food = MobileProtocol::client_item_id(food_item);
+                    let can_eat = p.food_level < 20 || client_food == 66;
+                    if can_eat {
+                        if let Some(slot) = (0..36).find(|s| {
+                            p.inv_item[*s] == food_item && p.inv_count[*s] > 0
+                        }) {
+                            p.food_level = (p.food_level + heal).min(20);
+                            p.food_saturation = (p.food_saturation
+                                + heal as f32 * sat_mod * 2.0)
+                                .min(p.food_level as f32);
+                            p.inv_count[slot] -= 1;
+                            if p.inv_count[slot] <= 0 {
+                                if client_food == 26 {
+                                    // ItemSoup returns an empty bowl.
+                                    p.inv_item[slot] = 281;
+                                    p.inv_count[slot] = 1;
+                                    if p.held_item == food_item {
+                                        p.held_item = 281;
+                                    }
+                                } else {
+                                    p.inv_item[slot] = 0;
+                                    p.inv_count[slot] = 0;
+                                    p.inv_clip[slot] = 0;
+                                    p.inv_total[slot] = 0;
+                                    if p.held_item == food_item {
+                                        p.held_item = 0;
+                                    }
+                                }
+                            }
+                            ate = true;
+                        }
+                    }
+                }
+                if ate {
+                    MobileProtocol::send_update_attribute(mp, sid);
+                    MobileProtocol::send_inventory_to(mp, sid);
+                    MobileProtocol::save_player_data(mp, sid);
+                    crate::log::info(&format!(
+                        "[MobileGame] {} ate item={} (+{} food)",
+                        peer_name, food_item, heal
+                    ));
+                }
+            }
+        }
+    }
+
+    // Server item id = client item id + 256 (bread 297 -> 41, beefCooked 364 -> 108).
+    fn client_item_id(item_id: i32) -> i32 {
+        if item_id > 255 {
+            item_id - 256
+        } else {
+            item_id
+        }
+    }
+
+    // BMGO ItemFood stats: (healAmount, saturationModifier), keyed by client item id.
+    fn food_stats(item_id: i32) -> Option<(i32, f32)> {
+        match MobileProtocol::client_item_id(item_id) {
+            4 => Some((4, 0.3)),
+            26 => Some((6, 0.6)),
+            41 => Some((5, 0.6)),
+            63 => Some((3, 0.3)),
+            64 => Some((8, 0.8)),
+            66 => Some((4, 1.2)),
+            93 => Some((2, 0.3)),
+            94 => Some((5, 0.6)),
+            101 => Some((2, 0.1)),
+            104 => Some((2, 0.3)),
+            107 => Some((3, 0.3)),
+            108 => Some((8, 0.8)),
+            109 => Some((2, 0.3)),
+            110 => Some((6, 0.6)),
+            111 => Some((4, 0.1)),
+            119 => Some((2, 0.8)),
+            135 => Some((4, 0.6)),
+            136 => Some((1, 0.3)),
+            137 => Some((6, 0.6)),
+            138 => Some((2, 0.3)),
+            140 => Some((6, 1.2)),
+            144 => Some((8, 0.3)),
+            156 => Some((5, 1.2)),
+            246 => Some((6, 0.6)),
+            247 => Some((6, 0.6)),
+            248 => Some((6, 0.6)),
+            _ => None,
         }
     }
 
@@ -3166,7 +3444,16 @@ impl MobileProtocol {
         if body.is_empty() {
             return;
         }
-        let action_type = body[0];
+        let raw_action = body[0];
+        let mut act_off = 0usize;
+        let action_type = get_svarint(body, &mut act_off).unwrap_or(raw_action as i32);
+        if let Some(p) = (*mp).peers.get_mut(&sid) {
+            match action_type {
+                4 => p.sprinting = true,
+                5 => p.sprinting = false,
+                _ => {}
+            }
+        }
         let (name, has_pos) = (*mp)
             .peers
             .get(&sid)
@@ -3176,7 +3463,7 @@ impl MobileProtocol {
             "[MobileGame] player action {}: type=0x{:02x}",
             name, action_type
         ));
-        if (action_type == 0x00 || action_type == 0x02) && has_pos {
+        if (raw_action == 0x00 || raw_action == 0x02) && has_pos {
             if let Some(p) = (*mp).peers.get(&sid).cloned() {
                 MobileProtocol::confirm_block_break(mp, sid, &p);
             }

@@ -100,6 +100,7 @@ fn main() {
             let mp = mobile::mp();
             if !mp.is_null() {
                 mobile::MobileProtocol::tick_grenades(mp);
+                mobile::MobileProtocol::tick_hunger(mp);
             }
         }
         std::thread::sleep(Duration::from_millis(5));
